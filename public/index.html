@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>自动化科研平台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main id="auth-view" class="auth-view" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <div class="auth-identity">
+        <span class="auth-brand-icon" data-icon="brand"></span>
+        <div>
+          <h1>自动化科研平台</h1>
+          <button type="button" class="app-version" data-action="release-notes" aria-haspopup="dialog" aria-controls="release-notes-dialog" title="查看更新日志">版本 {{APP_VERSION}}</button>
+        </div>
+      </div>
+      <div class="auth-content">
+        <h2 id="auth-title">准备登录</h2>
+        <p id="auth-help" class="auth-help" aria-live="polite">正在检查平台连接。</p>
+        <form id="auth-form" class="auth-form" method="post" hidden>
+          <label>用户名<input name="username" type="text" maxlength="40" autocomplete="username" required></label>
+          <label>密码<input name="password" type="password" maxlength="256" autocomplete="current-password" required></label>
+          <label id="auth-confirm-field" hidden>确认密码<input name="confirmation" type="password" maxlength="256" autocomplete="new-password"></label>
+          <p id="auth-error" class="form-error" role="alert" hidden></p>
+          <button id="auth-submit" class="button primary auth-submit" type="submit" disabled>登录</button>
+        </form>
+        <button id="auth-retry" class="button secondary" type="button" data-action="retry-auth" hidden>重试连接</button>
+      </div>
+    </div>
+  </main>
+  <div id="platform-shell" class="shell" hidden>
+    <aside id="task-sidebar" class="sidebar" aria-label="工作区导航">
+      <div class="brand"><span class="brand-icon" data-icon="brand"></span><div><span>自动化科研平台</span><small>Research Platform</small><button type="button" class="app-version" data-action="release-notes" aria-haspopup="dialog" aria-controls="release-notes-dialog" title="查看更新日志">版本 {{APP_VERSION}}</button></div></div>
+      <button class="sidebar-new" type="button" data-action="new"><span data-icon="plus"></span>新建研究</button>
+      <div class="sidebar-section"><h2>研究任务</h2><span id="task-count" class="sidebar-count">0</span></div>
+      <div id="task-scope" class="task-scope" role="group" aria-label="任务归档筛选" hidden>
+        <button type="button" data-action="task-scope" data-option="active" aria-pressed="true" aria-controls="task-list">未归档</button>
+        <button type="button" data-action="task-scope" data-option="archived" aria-pressed="false" aria-controls="task-list">已归档</button>
+      </div>
+      <nav id="task-list" class="task-list" aria-label="任务列表"></nav>
+      <div class="sidebar-bottom">
+        <p id="queue-status" class="queue-status" hidden></p>
+        <section class="sidebar-tools" aria-labelledby="sidebar-tools-title">
+          <h2 id="sidebar-tools-title">工具</h2>
+          <button class="settings-link" type="button" data-action="independent-reproduction" aria-haspopup="dialog" aria-controls="task-dialog"><span data-icon="files"></span>独立论文复现<span data-icon="chevron" class="settings-chevron"></span></button>
+        </section>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div class="breadcrumb"><button type="button" id="toggle-sidebar" class="icon-button sidebar-toggle" aria-controls="task-sidebar" aria-expanded="true" aria-label="收起任务栏" title="收起任务栏" data-action="sidebar"><span data-icon="menu"></span></button><span>工作区</span><span data-icon="chevron"></span><strong id="breadcrumb-current">研究总览</strong></div>
+        <div class="top-actions">
+          <button id="task-research-chat" class="button secondary task-chat-launcher" type="button" data-action="decision-chat" aria-haspopup="dialog" aria-controls="task-research-chat-dialog" aria-expanded="false" hidden><span data-icon="chat"></span>研究对话</button>
+          <details id="connection-menu" class="top-disclosure">
+            <summary id="connection-menu-toggle" class="top-trigger connection-trigger" aria-controls="connection-panel" data-health="checking"><span class="status-dot" aria-hidden="true"></span><span id="connection-summary-text">连接状态</span></summary>
+            <div id="connection-panel" class="top-disclosure-panel connection-panel">
+              <ul id="service-connections" class="service-connections" aria-label="运行连接状态"></ul>
+              <button id="refresh-connections" class="button secondary" type="button" data-action="refresh-connections"><span data-icon="refresh"></span><span id="refresh-connections-label">重新检查</span></button>
+            </div>
+          </details>
+          <button class="top-settings icon-button" type="button" title="运行设置" aria-label="运行设置" data-action="settings"><span data-icon="settings"></span></button>
+          <details id="account-menu" class="top-disclosure">
+            <summary id="account-menu-toggle" class="top-trigger account" aria-controls="account-actions"><span data-icon="user"></span><b id="account-name"></b><span class="top-trigger-chevron" data-icon="chevron"></span></summary>
+            <div id="account-actions" class="top-disclosure-panel account-actions">
+              <button type="button" data-action="researcher-directory" aria-haspopup="dialog" aria-controls="researchers-dialog"><span data-icon="users"></span>研究者信息</button>
+              <button id="logout-button" type="button" data-action="logout"><span data-icon="logout"></span>退出登录</button>
+            </div>
+          </details>
+        </div>
+      </header>
+      <div class="workbench">
+        <section class="overview" aria-labelledby="workspace-title">
+          <div>
+            <h1 id="workspace-title">研究总览</h1>
+            <p>跟踪实验、核验证据，并在关键节点做出研究决策。</p>
+          </div>
+          <button class="button primary create-button" type="button" data-action="new"><span data-icon="plus"></span>新建研究</button>
+        </section>
+        <section id="stats" class="stats" aria-label="任务统计"></section>
+        <p id="guided-activity-announcement" class="visually-hidden" role="status" aria-atomic="true"></p>
+        <div id="workspace"></div>
+      </div>
+    </main>
+  </div>
+  <div id="toast" class="toast" aria-live="polite" hidden></div>
+
+  <dialog id="release-notes-dialog" aria-labelledby="release-notes-title">
+    <form method="dialog">
+      <header class="dialog-head"><h2 id="release-notes-title">更新日志</h2><button type="submit" class="icon-button close" aria-label="关闭更新日志"><span data-icon="close"></span></button></header>
+      <label class="release-search">搜索更新日志<input id="release-notes-search" type="search" placeholder="版本号或更新内容" autocomplete="off"></label>
+      <div class="dialog-body release-notes" id="release-notes-list">{{RELEASE_NOTES}}<p class="short-info" id="release-notes-empty" hidden>没有找到匹配的更新记录。</p></div>
+      <footer class="dialog-foot release-footer"><p id="release-notes-count" aria-live="polite"></p><button type="submit" class="button secondary">关闭</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="experiment-intervention-dialog" class="editing-dialog experiment-intervention-dialog" aria-labelledby="experiment-intervention-title">
+    <form id="experiment-intervention-form" method="post">
+      <header class="dialog-head">
+        <div><h2 id="experiment-intervention-title"></h2><p id="experiment-intervention-task"></p></div>
+        <button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button>
+      </header>
+      <div class="dialog-body">
+        <p id="experiment-intervention-help" class="field-help"></p>
+        <div id="experiment-intervention-settings" class="experiment-intervention-settings" hidden></div>
+        <label id="experiment-intervention-code-field" hidden>Python 源码<textarea name="content" class="experiment-code-editor" maxlength="256000" spellcheck="false" autocomplete="off" wrap="off"></textarea></label>
+        <label id="experiment-intervention-reason-field" hidden>记录原因<textarea name="reason" maxlength="1500" rows="4" placeholder="说明当前未完成重现的原因，或本轮将保留的局限。"></textarea></label>
+        <p id="experiment-intervention-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary" id="experiment-intervention-submit">保存</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="task-delete-dialog" aria-labelledby="task-delete-title" aria-describedby="task-delete-scope">
+    <form id="task-delete-form" method="post">
+      <header class="dialog-head"><h2 id="task-delete-title">永久删除研究任务</h2><button type="button" class="icon-button close" aria-label="取消删除" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <p class="directory-delete-question">确定删除「<strong id="task-delete-name"></strong>」？</p>
+        <p id="task-delete-scope" class="short-info">任务记录、研究日志、文献附件和投稿材料将从此工作台永久删除。此操作无法撤销。</p>
+        <p id="task-delete-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close" autofocus>取消</button><button type="submit" class="button danger-button">永久删除</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="task-dialog" class="research-dialog" aria-labelledby="task-dialog-title">
+    <form id="task-form" method="post" novalidate>
+      <header class="dialog-head"><div><h2 id="task-dialog-title">新建研究</h2><p id="task-dialog-intro">从已有论文查找相关研究并形成候选研究点。</p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <nav class="research-nav" role="tablist" aria-label="研究表单章节">
+        <button type="button" role="tab" id="research-question-tab" data-action="form-tab" data-section="research-question" aria-controls="research-question" aria-selected="true" tabindex="0"><span data-icon="plan" aria-hidden="true"></span><span>研究设计</span></button>
+        <button type="button" role="tab" id="research-evaluation-tab" data-action="form-tab" data-section="research-evaluation" aria-controls="research-evaluation" aria-selected="false" tabindex="-1"><span data-icon="chart" aria-hidden="true"></span><span>评估标准</span></button>
+        <button type="button" role="tab" id="research-execution-tab" data-action="form-tab" data-section="research-execution" aria-controls="research-execution" aria-selected="false" tabindex="-1"><span data-icon="terminal" aria-hidden="true"></span><span>实验执行</span></button>
+        <button type="button" role="tab" id="research-journal-tab" data-action="form-tab" data-section="research-journal" aria-controls="research-journal" aria-selected="false" tabindex="-1"><span data-icon="files" aria-hidden="true"></span><span>期刊与稿件信息</span></button>
+      </nav>
+      <div class="dialog-body research-form-body">
+        <section class="research-tab-panel" id="research-question" role="tabpanel" aria-labelledby="research-question-tab" tabindex="0">
+        <fieldset class="research-section">
+          <legend>研究设计</legend>
+          <div class="research-workflow">
+            <div id="research-workflow-field"><label>研究方式<select name="workflow"><option value="guided" selected>文献驱动研究</option><option value="manual">手动配置实验</option></select></label><p id="workflow-description" class="field-help">先分析您提交的论文并检索相关论文，再综合提出候选研究点。</p></div>
+            <div id="task-ai-service-field" hidden><label>本研究使用的 AI 服务<select name="aiServiceId" aria-describedby="task-ai-service-help"></select></label><p id="task-ai-service-help" class="field-help"></p></div>
+          </div>
+          <div id="reproduction-source-fields" class="guided-create-group" hidden>
+            <div class="form-grid">
+              <label>复现入口<select name="reproductionMode"><option value="github">有 GitHub 仓库</option><option value="paper">只有论文</option></select></label>
+              <label>目标结果<input name="reproductionTarget" maxlength="240" placeholder="例如 表 2 第 3 行的测试集结果"></label>
+            </div>
+            <div id="reproduction-github-fields" class="form-grid">
+              <label>GitHub 仓库<input name="reproductionRepository" type="url" maxlength="500" placeholder="https://github.com/owner/repository"></label>
+              <label>论文对应的 Git 提交<input name="reproductionRevision" maxlength="40" pattern="[0-9a-fA-F]{40}" spellcheck="false" placeholder="40 位提交哈希" title="请输入 40 位十六进制提交哈希"></label>
+            </div>
+          </div>
+          <div id="guided-paper-fields" class="guided-create-group" aria-labelledby="guided-papers-title">
+            <div class="guided-create-heading"><div><h3 id="guided-papers-title">起始论文</h3><p id="guided-papers-help" class="field-help">工作台以您提供的论文为起点检索相关研究。已读取的文献内容会发给所选 AI 服务，用于综合分析。</p></div></div>
+            <input id="guided-file-picker" type="file" accept=".pdf,.txt,.md,application/pdf,text/plain,text/markdown" multiple hidden>
+            <button id="guided-dropzone" class="paper-dropzone" type="button" data-action="pick-guided-files" aria-describedby="guided-file-limits">
+              <span class="paper-upload-icon" data-icon="upload"></span>
+              <span><strong>拖入多篇文献，或点击选择文件</strong><small id="guided-file-limits">PDF、TXT、MD，最多六条文献 · 单文件 8 MiB · 附件合计 16 MiB</small></span>
+            </button>
+            <div class="paper-intake-summary"><span id="guided-file-summary" class="field-help" aria-live="polite"></span></div>
+            <ul id="guided-file-list" class="paper-intake-list" aria-label="已选择的文献附件"></ul>
+            <p id="guided-file-error" class="form-error" role="alert" hidden></p>
+            <details id="guided-paper-supplement" class="paper-supplement">
+              <summary>补充 DOI、链接或摘录（可选）</summary>
+              <div id="guided-paper-rows" class="guided-input-rows"></div>
+              <div class="guided-row-footer"><button type="button" class="button secondary" data-action="add-guided-paper"><span data-icon="plus"></span>添加文献资料</button></div>
+            </details>
+            <label id="guided-ideas-field">研究想法<textarea name="ideas" rows="3" placeholder="可选，告诉平台你希望优先探索的机制、场景或改进方法"></textarea></label>
+          </div>
+          <details id="research-background" class="paper-supplement research-background">
+          <summary id="research-background-label">补充研究背景（可选）</summary>
+          <div class="research-background-fields">
+          <div class="form-grid">
+            <label>研究名称<input name="title" maxlength="180" placeholder="可选，留空使用默认名称"></label>
+            <label>英文题目<input name="titleEnglish" placeholder="可选，用于稿件标题"></label>
+          </div>
+          <label>研究目标<textarea name="goal" rows="4" placeholder="可选，填写关注的问题或预期成果"></textarea></label>
+          <div class="form-grid" id="manual-reference-fields" hidden>
+            <label>参考资料<textarea name="references" rows="6" placeholder="每行一条链接、DOI 或论文标题"></textarea></label>
+            <label>摘要或研究笔记<textarea name="context" rows="6" placeholder="提供参考论文的关键发现和与本研究相关的实验细节"></textarea></label>
+          </div>
+          <div class="form-grid">
+            <label>基线方法<textarea name="baseline" rows="4" placeholder="方法名、已有分数和复现状态"></textarea></label>
+            <label>数据集<textarea name="dataset" rows="4" placeholder="数据来源、版本、任务及切分方式"></textarea></label>
+            <label>评估协议<textarea name="protocol" rows="4" placeholder="指标定义、训练和推理设置、验证集与测试集"></textarea></label>
+            <label>候选假设<textarea name="hypotheses" rows="4" placeholder="期望改进的机制、可能观察到的结果"></textarea></label>
+          </div>
+          <label>资源与约束<textarea name="constraints" rows="3" placeholder="硬件、训练次数、数据授权和必须保留的实验条件"></textarea></label>
+          </div>
+          </details>
+        </fieldset>
+        </section>
+        <section class="research-tab-panel" id="research-evaluation" role="tabpanel" aria-labelledby="research-evaluation-tab" tabindex="0" hidden>
+        <fieldset class="research-section">
+          <legend>评估标准</legend>
+          <p id="guided-evaluation-intake-note" class="field-help research-evaluation-note">候选研究点就绪后，可在任务详情依据已核实的基线和指标设置评估标准。</p>
+          <div id="reproduction-evaluation-fields" class="evaluation-field-stack" hidden>
+            <div class="form-grid">
+              <label>主指标<input name="reproductionMetric" maxlength="80" placeholder="例如 accuracy"></label>
+              <label>指标方向<select name="reproductionDirection"><option value="max">越高越好</option><option value="min">越低越好</option></select></label>
+              <label>论文报告值（可选）<input name="reproductionReferenceValue" type="number" step="any"></label>
+              <label>数值复算容差<input name="reproductionTolerance" type="number" min="0" step="any" value="0.01"></label>
+              <label>相对基线的最小实际效应<input name="reproductionMinEffect" type="number" min="0" step="any" value="0"></label>
+            </div>
+            <p class="field-help">报告值、容差和最小实际效应使用相同单位。报告值用于正式对照。</p>
+          </div>
+          <div id="manual-evaluation-fields" class="evaluation-field-stack" hidden>
+          <label>评估模式<select name="evaluationMode"><option value="metrics">按实验指标</option><option value="open" selected>开放式探索</option><option value="literature">按文献结果比较</option></select></label>
+          <div class="row-editor" id="metric-editor" data-editor="metrics" hidden>
+            <p class="field-help">可设置多个指标。目标值留空时，平台会记录该指标的结果。</p>
+            <div class="editor-rows" data-rows></div>
+            <button type="button" class="button secondary" data-action="add-metric"><span data-icon="plus"></span>添加指标</button>
+          </div>
+          <p class="field-help" id="open-mode-help">平台展示实验实际报告的指标，由你结合研究证据决定何时收敛。</p>
+          <div class="row-editor" id="literature-editor" data-editor="literature" hidden>
+            <p class="field-help">按已确认可比的论文计数。同一论文的全部可比指标均严格胜出才计为超过该论文，超过 80% 的论文后达标。</p>
+            <div class="editor-rows" data-rows></div>
+            <button type="button" class="button secondary" data-action="add-literature"><span data-icon="plus"></span>添加文献对照</button>
+          </div>
+          </div>
+        </fieldset>
+        </section>
+        <section class="research-tab-panel" id="research-execution" role="tabpanel" aria-labelledby="research-execution-tab" tabindex="0" hidden>
+        <fieldset class="research-section">
+          <legend>实验执行</legend>
+          <div class="form-grid">
+            <label id="manual-run-field" hidden>运行方式<select name="mode"><option value="demo">演示数据</option><option value="local">本机运行</option><option value="ssh">远程 SSH</option></select></label>
+            <div id="guided-ssh-field" class="guided-remote-info"><strong>远程 SSH</strong><p class="field-help">选定方向后，平台会在运行设置所配置的服务器上部署和执行生成的实验代码。</p></div>
+            <div id="reproduction-local-field" class="guided-remote-info" hidden><strong>本机复现</strong><p class="field-help">查证并确认实验入口后，可运行验证与正式评估。</p></div>
+            <label>每轮实验预算（分钟）<input name="budgetMinutes" type="number" min="0.1" max="10080" step="0.1" value="30" required></label>
+          </div>
+          <label id="command-field" hidden>实验命令<input name="command" placeholder="例如 python train.py --seed 42"></label>
+          <div id="new-task-gpu-fields" class="gpu-task-fields" hidden>
+            <label>计算设备<select name="gpuDevice" aria-describedby="new-task-gpu-help"></select></label>
+            <p id="new-task-gpu-help" class="field-help"></p>
+          </div>
+          <p id="form-help" class="field-help" hidden>演示数据用于体验工作流和人工决策。</p>
+          <div id="guided-execution-fields" class="guided-create-group">
+            <label>环境说明<textarea name="environmentNotes" rows="3" maxlength="8000" placeholder="可选，注明 Python 环境、依赖、GPU 或共享路径"></textarea></label>
+            <div class="guided-create-heading"><div><h3>预填数据来源（可选）</h3><p class="field-help">可先填写 HTTPS 下载地址或 Linux 绝对路径。候选研究点就绪后，也可选择 GitHub 数据建议。</p></div></div>
+            <div id="guided-dataset-rows" class="guided-input-rows"></div>
+            <div class="guided-row-footer"><button type="button" class="button secondary" data-action="add-guided-dataset"><span data-icon="plus"></span>添加数据来源</button></div>
+          </div>
+        </fieldset>
+        </section>
+        <section class="research-tab-panel" id="research-journal" role="tabpanel" aria-labelledby="research-journal-tab" tabindex="0" hidden>
+        <fieldset class="research-section">
+          <legend>期刊与稿件信息</legend>
+          <div class="form-grid journal-grid">
+            <label>目标期刊<input name="journalName" placeholder="可留空，之后可指定"></label>
+            <label>官方投稿指南网址<input name="journalUrl" type="url" placeholder="https://…"></label>
+            <label>文章类型<input name="journalArticleType" placeholder="例如 Research Article"></label>
+          </div>
+          <div class="form-grid">
+            <label>作者及顺序<textarea name="authors" rows="3" placeholder="按拟投稿顺序填写姓名"></textarea></label>
+            <label>作者单位<textarea name="affiliations" rows="3" placeholder="单位及作者对应关系"></textarea></label>
+            <label>通讯作者邮箱<input name="correspondingEmail" type="email"></label>
+            <label>数据和代码可用性<textarea name="availability" rows="3" placeholder="公开地址、受限条件或可获取方式"></textarea></label>
+            <label>伦理声明<textarea name="ethics" rows="3"></textarea></label>
+            <label>资助信息<textarea name="funding" rows="3"></textarea></label>
+            <label>利益冲突声明<textarea name="conflicts" rows="3"></textarea></label>
+            <label>已有图表说明<textarea name="figureNotes" rows="3" placeholder="记录真实图表的内容、来源和生成条件"></textarea></label>
+          </div>
+        </fieldset>
+        </section>
+        <p id="task-form-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary guided-primary-action"><span data-icon="play"></span><span id="task-submit-label">检索与分析文献</span></button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="reproduction-dialog" class="editing-dialog" aria-labelledby="reproduction-dialog-title">
+    <form id="reproduction-form" method="post">
+      <header class="dialog-head"><div><h2 id="reproduction-dialog-title">论文复现</h2><p id="reproduction-dialog-help"></p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <div id="reproduction-editor"></div>
+        <p id="reproduction-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" id="reproduction-submit" class="button primary">保存</button><button type="submit" id="reproduction-remove" class="button secondary" value="remove" formnovalidate hidden>移除此参数</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="guided-evaluation-dialog" class="editing-dialog" aria-labelledby="guided-evaluation-title">
+    <form id="guided-evaluation-form" method="post">
+      <header class="dialog-head"><div><h2 id="guided-evaluation-title">设置评估标准</h2><p>依据已分析的指标、基线和可比文献，定义本项研究的实验目标。</p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <label>评估模式<select name="evaluationMode"><option value="open">开放式探索</option><option value="metrics">按实验指标</option><option value="literature">按文献结果比较</option></select></label>
+        <p class="field-help" data-evaluation-mode="open">记录实验实际报告的指标，根据收集的证据决定是否收敛。</p>
+        <div id="guided-metric-editor" class="row-editor" data-evaluation-mode="metrics" data-editor="metrics" hidden>
+          <p class="field-help">可设置多个指标，目标值也可留空。</p>
+          <div class="editor-rows" data-rows></div>
+          <button type="button" class="button secondary" data-action="add-metric"><span data-icon="plus"></span>添加指标</button>
+        </div>
+        <div id="guided-literature-editor" class="row-editor" data-evaluation-mode="literature" data-editor="literature" hidden>
+          <p class="field-help">严格超过 80% 的已确认可比论文后达标。每篇论文的全部可比指标都须胜出。</p>
+          <div class="editor-rows" data-rows></div>
+          <button type="button" class="button secondary" data-action="add-literature"><span data-icon="plus"></span>添加文献对照</button>
+        </div>
+        <p id="guided-evaluation-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">保存评估标准</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="benchmarks-dialog" class="editing-dialog" aria-labelledby="benchmarks-title">
+    <form id="benchmarks-form" method="post">
+      <header class="dialog-head"><div><h2 id="benchmarks-title">编辑文献对照</h2><p>确认评估协议可比后，记录才进入胜率统计。</p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <div class="row-editor" data-editor="literature">
+          <div class="editor-rows" data-rows></div>
+          <button type="button" class="button secondary" data-action="add-literature"><span data-icon="plus"></span>添加文献对照</button>
+        </div>
+        <p id="benchmarks-form-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">保存文献对照</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="journal-dialog" class="editing-dialog journal-dialog" aria-labelledby="journal-title">
+    <form id="journal-form" method="post">
+      <header class="dialog-head"><div><h2 id="journal-title">目标期刊与投稿指南</h2><p>提供官方网址可帮助平台核对作者指南和格式模板。</p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <label>期刊名称<input name="name" required maxlength="180"></label>
+        <label>官方投稿指南网址<input name="officialUrl" type="url" placeholder="https://…"></label>
+        <label>文章类型<input name="articleType" placeholder="例如 Research Article"></label>
+        <p id="journal-form-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">查找官方指南</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="researchers-dialog" class="directory-dialog" aria-labelledby="researchers-title">
+    <header class="dialog-head"><div><h2 id="researchers-title">研究者信息</h2><p>保存可在不同研究任务中引用的作者资料。</p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+    <div class="dialog-body directory-body">
+      <section class="directory-pane" aria-labelledby="directory-list-title">
+        <h3 id="directory-list-title">研究者库</h3>
+        <div id="researcher-list" class="researcher-list" aria-live="polite"><p class="short-info">正在加载研究者。</p></div>
+      </section>
+      <form id="researcher-form" class="directory-pane directory-create" method="post" aria-labelledby="researcher-form-title">
+        <h3 id="researcher-form-title">添加研究者</h3>
+        <div class="form-grid directory-form-grid">
+          <label>姓名<input name="name" required maxlength="120" autocomplete="off"></label>
+          <label>职称<input name="title" maxlength="120" placeholder="例如 副教授" autocomplete="off"></label>
+          <label class="directory-wide">邮箱<input name="email" type="email" maxlength="254" autocomplete="off"></label>
+          <label class="directory-wide">单位名称<input name="organization" maxlength="240" autocomplete="off"></label>
+          <label class="directory-wide">单位地址<textarea name="organizationAddress" rows="2" maxlength="600" autocomplete="off"></textarea></label>
+          <label class="directory-wide">ORCID<input name="orcid" maxlength="100" placeholder="ORCID 编号或 https://orcid.org/…" autocomplete="off"></label>
+        </div>
+        <p id="researcher-form-error" class="form-error" role="alert" hidden></p>
+        <div class="directory-form-actions">
+          <button id="cancel-researcher-edit" type="button" class="button secondary" data-action="cancel-researcher-edit" hidden>取消编辑</button>
+          <button id="save-researcher" type="submit" class="button primary"><span data-icon="plus" id="save-researcher-icon"></span><span id="save-researcher-label">添加研究者</span></button>
+        </div>
+      </form>
+    </div>
+    <footer class="dialog-foot"><button id="researchers-close" type="button" class="button secondary" data-action="close">关闭</button></footer>
+  </dialog>
+
+  <dialog id="researcher-delete-dialog" class="journal-dialog" aria-labelledby="researcher-delete-title">
+    <form id="researcher-delete-form" method="post">
+      <header class="dialog-head"><div><h2 id="researcher-delete-title">删除研究者</h2></div><button type="button" class="icon-button close" aria-label="取消删除" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <p class="directory-delete-question">确定从研究者库删除 <strong id="researcher-delete-name"></strong>？</p>
+        <p class="short-info">既有研究任务中已保存的作者资料会保留。</p>
+        <p id="researcher-delete-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close" autofocus>取消</button><button type="submit" class="button danger-button">确认删除</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="authors-dialog" class="directory-dialog" aria-labelledby="authors-title">
+    <form id="authors-form" method="post">
+      <header class="dialog-head"><div><h2 id="authors-title">从研究者库选择作者</h2><p id="authors-task-name"></p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <div class="directory-body author-picker-body">
+          <section class="directory-pane" aria-labelledby="available-authors-title">
+            <div class="author-picker-heading"><h3 id="available-authors-title">可选研究者</h3><button id="manage-author-researchers" class="button secondary" type="button" data-action="researcher-directory" aria-haspopup="dialog" aria-controls="researchers-dialog"><span data-icon="users"></span>管理研究者</button></div>
+            <div id="author-candidates" class="researcher-list"><p class="short-info">正在加载研究者。</p></div>
+          </section>
+          <section class="directory-pane" aria-labelledby="ordered-authors-title">
+            <h3 id="ordered-authors-title">署名顺序</h3>
+            <div id="author-order" class="researcher-list"></div>
+            <p id="author-record-update" class="field-help" hidden>部分作者的名录资料已更新。保存署名后，会应用这些资料。</p>
+            <label class="author-corresponding">通讯作者<select id="corresponding-researcher" aria-describedby="corresponding-help"></select><span id="corresponding-help" class="field-help">从已选作者中指定，可暂不指定。</span></label>
+          </section>
+        </div>
+        <p id="authors-form-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">保存署名</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="profile-dialog" class="editing-dialog" aria-labelledby="profile-title">
+    <form id="profile-form" method="post">
+      <header class="dialog-head"><div><h2 id="profile-title">编辑研究与稿件信息</h2></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <p id="profile-managed-note" class="field-help profile-managed" hidden>署名、作者单位和通讯邮箱来自当前作者选择。可在目标期刊面板调整署名。</p>
+        <div class="form-grid" id="profile-fields"></div>
+        <p id="profile-form-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">保存研究信息</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-dialog-title">
+    <form id="settings-form" method="post">
+      <header class="dialog-head"><div><h2 id="settings-dialog-title">运行设置</h2><p>配置方向规划、论文草拟和实验执行的连接。</p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <fieldset id="ai-services-fieldset" hidden>
+          <legend><span data-icon="spark"></span>AI 服务</legend>
+          <div class="service-manager-head"><p class="field-help">可保存多个服务。新研究预选默认服务，可针对该研究另选。</p><button type="button" class="button secondary" data-action="add-ai-service"><span data-icon="plus"></span>添加 AI 服务</button></div>
+          <div id="ai-services-list"></div>
+        </fieldset>
+        <fieldset id="legacy-ai-settings" hidden><legend><span data-icon="spark"></span>AI 服务</legend><label>接口地址<input name="aiBaseUrl" placeholder="https://api.example.com/v1" autocomplete="off"></label><div class="form-grid"><label>模型名称<input name="aiModel" placeholder="配置提供商的模型名称" autocomplete="off"></label><div class="secret-field"><label>API 密钥<input name="apiKey" type="password" autocomplete="new-password"></label><label class="check-label"><input name="clearApiKey" type="checkbox">清除已保存密钥</label></div></div></fieldset>
+        <fieldset id="github-settings" hidden>
+          <legend><span data-icon="lock"></span>GitHub API</legend>
+          <div class="github-token-row">
+            <label>GitHub Token（可选）<input name="githubToken" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false" aria-describedby="github-token-help"></label>
+            <button id="github-check" type="button" class="button secondary" data-action="check-github"><span data-icon="refresh"></span><span>测试连接</span></button>
+          </div>
+          <div class="service-manager-head">
+            <p class="field-help" id="github-token-help">建议使用仅可读取公开仓库的细粒度个人访问令牌。测试不会保存输入，点击下方「保存设置」后生效。</p>
+            <label id="github-clear" class="check-label" hidden><input name="clearGithubToken" type="checkbox">清除已保存令牌</label>
+          </div>
+          <div id="github-status" role="status" aria-live="polite"></div>
+        </fieldset>
+        <fieldset>
+          <legend><span data-icon="terminal"></span>实验服务器</legend>
+          <div class="form-grid host"><label>服务器地址<input name="remoteHost" placeholder="research.example.com" autocomplete="off"></label><label>SSH 端口<input name="remotePort" type="number" min="1" max="65535" value="22"></label></div>
+          <div class="form-grid"><label>SSH 用户<input name="remoteUser" autocomplete="off"></label><div class="secret-field"><label>SSH 口令<input name="remotePassword" type="password" autocomplete="new-password"></label><label class="check-label"><input name="clearRemotePassword" type="checkbox">清除已保存口令</label></div></div>
+          <div class="form-grid host"><label>代码目录<input name="codeDir" placeholder="本机或 SSH 服务器上的路径" autocomplete="off"></label><label>并行任务数<input name="maxParallel" type="number" min="1" max="8" value="2" required></label></div>
+          <label>共享资产目录（可选）<input name="assetRoot" maxlength="1200" placeholder="/data/hubo/assets" autocomplete="off" spellcheck="false" aria-describedby="asset-root-help"></label>
+          <p class="field-help" id="asset-root-help">数据、模型、源码和评测资源在此分类管理，供同一 SSH 账号的各任务复用。留空时使用代码目录下的 assets。</p>
+          <label>数据与模型准备时限（小时）<input name="dataPreparationBudgetHours" type="number" min="1" max="168" step="1" value="6" required aria-describedby="data-preparation-budget-help"></label>
+          <p class="field-help" id="data-preparation-budget-help">远程研究在启动实验前准备和核验数据与模型的时间单独计算，默认最多 6 小时。实验按各任务的每轮预算运行。</p>
+          <label>远程 Python 路径（可选）<input name="remotePython" placeholder="/opt/conda/envs/research/bin/python" autocomplete="off" spellcheck="false" aria-describedby="remote-python-help"></label>
+          <p class="field-help" id="remote-python-help">留空时自动选择服务器上的兼容环境。填写现有环境中 Python 的绝对路径可指定解释器。</p>
+        </fieldset>
+        <fieldset id="gpu-settings-fieldset" hidden>
+          <legend>GPU 调度</legend>
+          <div class="gpu-inventory-toolbar">
+            <p id="gpu-inventory-status" class="field-help" role="status"></p>
+            <button id="gpu-inventory-refresh" type="button" class="button secondary" data-action="refresh-gpu-inventory"><span data-icon="refresh"></span><span>刷新 GPU</span></button>
+          </div>
+          <div id="gpu-inventory-list" class="gpu-inventory-list"></div>
+          <p id="gpu-inventory-error" class="form-error" role="alert" hidden></p>
+        </fieldset>
+        <p class="field-help"><span data-icon="lock"></span><span id="secret-persistence-hint">密钥和口令仅存于运行进程内存，服务重启后需要重新填写。</span></p>
+        <p id="settings-form-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">保存设置</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="task-gpu-dialog" class="editing-dialog" aria-labelledby="task-gpu-title">
+    <form id="task-gpu-form" method="post">
+      <header class="dialog-head"><div><h2 id="task-gpu-title">更改计算设备</h2><p id="task-gpu-name"></p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <label>计算设备<select name="gpuDevice" aria-describedby="task-gpu-help"></select></label>
+        <p id="task-gpu-help" class="field-help"></p>
+        <p id="task-gpu-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">保存</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="ai-service-dialog" aria-labelledby="ai-service-dialog-title">
+    <form id="ai-service-form" method="post">
+      <header class="dialog-head"><div><h2 id="ai-service-dialog-title">添加 AI 服务</h2></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <label>服务名称<input name="name" maxlength="100" placeholder="例如 文献分析或通用研究模型" required></label>
+        <label>接口地址<input name="aiBaseUrl" placeholder="https://api.example.com/v1" autocomplete="off" required></label>
+        <label>模型名称<input name="aiModel" placeholder="提供商的模型标识" autocomplete="off" required></label>
+        <div class="secret-field"><label>API 密钥<input name="apiKey" type="password" autocomplete="new-password"></label><label id="ai-service-clear-key" class="check-label" hidden><input name="clearApiKey" type="checkbox">清除这项服务已保存的密钥</label></div>
+        <label class="check-label"><input name="makeDefault" type="checkbox">设为默认 AI 服务</label>
+        <p id="ai-service-form-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">保存服务</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="delete-ai-service-dialog" aria-labelledby="delete-ai-service-title">
+    <form id="delete-ai-service-form" method="post">
+      <header class="dialog-head"><div><h2 id="delete-ai-service-title">删除 AI 服务</h2></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body"><p>确定删除「<strong id="delete-ai-service-name"></strong>」及其保存的密钥？</p><p id="delete-ai-service-error" class="form-error" role="alert" hidden></p></div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button danger-button">确认删除</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="model-path-dialog" aria-labelledby="model-path-title">
+    <form id="model-path-form">
+      <header class="dialog-head"><div><h2 id="model-path-title">指定服务器路径</h2><p id="model-path-name"></p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body">
+        <label>模型目录或检查点的绝对路径<input name="path" maxlength="500" autocomplete="off" spellcheck="false" placeholder="/data/hubo/assets/models/…"></label>
+        <p class="field-help">仅对本任务生效。留空恢复自动查找。保存后使用所选 Python 环境离线核验，不会启动实验。</p>
+        <p class="form-error" id="model-path-error" role="alert"></p>
+      </div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">保存并核验</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="task-ai-service-dialog" aria-labelledby="task-ai-service-title">
+    <form id="task-ai-service-form" method="post">
+      <header class="dialog-head"><div><h2 id="task-ai-service-title">更换研究的 AI 服务</h2><p id="task-ai-service-title-detail"></p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <div class="dialog-body"><label>AI 服务<select name="aiServiceId" required></select></label><p class="field-help">后续需要 AI 的工作将使用选定的服务。</p><p id="task-ai-service-error" class="form-error" role="alert" hidden></p></div>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button primary">保存选择</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="log-audit-dialog" class="log-audit-dialog" aria-labelledby="log-audit-title">
+    <header class="dialog-head"><div><h2 id="log-audit-title">研究日志</h2><p id="log-audit-task"></p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+    <div class="dialog-body log-audit-body">
+      <div class="audit-toolbar">
+        <button id="log-audit-older" type="button" class="button secondary" data-action="audit-log-older" hidden>加载更早日志</button>
+        <button id="log-audit-retry" type="button" class="button secondary" data-action="audit-log-retry" hidden>重试加载</button>
+        <p id="log-audit-status" class="field-help" role="status"></p>
+      </div>
+      <p id="log-audit-error" class="form-error" role="alert" hidden></p>
+      <div id="log-audit-scroll" class="log-audit-scroll" tabindex="0" role="region" aria-label="完整日志记录">
+        <ol id="log-audit-list" class="log-audit-list"></ol>
+      </div>
+    </div>
+    <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">关闭</button><a id="log-audit-download" class="button primary" download hidden><span data-icon="download"></span>下载完整日志</a></footer>
+  </dialog>
+
+  <dialog id="draft-dialog" class="draft-dialog" aria-labelledby="draft-title">
+    <div class="dialog-head"><div><h2 id="draft-title">论文草稿</h2><p id="draft-subtitle"></p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></div>
+    <div class="dialog-body"><textarea id="draft-content" class="draft-content" aria-label="论文草稿内容" readonly rows="18"></textarea></div>
+    <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">关闭</button><button type="button" class="button primary" data-action="download"><span data-icon="download"></span><span id="draft-download-label">下载草稿</span></button></footer>
+  </dialog>
+</body>
+</html>

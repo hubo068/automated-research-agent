@@ -1,0 +1,15 @@
+自动化科研平台 · Windows x64 本机开发版
+
+先将 ZIP 完整解压，再双击“启动开发版.cmd”或 start-development.cmd。运行环境已经包含在 ZIP 里，无需为工作台另装 Python。浏览器默认访问 http://127.0.0.1:8792。启动窗口保持打开，按 Ctrl+C 停止当前开发版。
+
+代码和数据独立保存。首次启动且未指定已有项目时，默认数据在 %LOCALAPPDATA%\ResearchPlatformDevelopment\workspace\.research-data\dev。以后把新版解压到新目录并启动，会沿用同一 Windows 用户记住的开发工作区。各版 ZIP 均不包含账号、密钥、日志、任务和研究数据。
+
+如果原先从项目里的“启动开发版.cmd”运行，关闭旧的开发窗口，再在新版解压目录的命令提示符运行（示例路径请改成原项目根目录）：
+
+    start-development.cmd --workspace-dir "D:\work\07ai-app\automated-research-agent"
+
+工作台会沿用该项目的 .research-data\dev。请指定项目根目录，而不是 .research-data 或 dev 文件夹。开发版只使用开发数据目录，联调版/正式版的数据和运行方式独立管理。不要在不同端口同时打开共用同一开发数据目录的两个工作台。
+
+本机 Windows 开发版默认使用当前 Windows 账户加密保存模型密钥和 SSH 口令。首启可以创建开发用管理员。运行真实研究所需的模型服务、实验服务器和数据网络依然取决于所在环境。
+
+重复使用方式：结束旧开发窗口，完整解压新 ZIP，再双击新版启动脚本。源文件可直接编辑。修改 Python 源码后重启开发窗口即可，已有开发账号、任务和设置会保留。

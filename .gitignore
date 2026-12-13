@@ -1,0 +1,26 @@
+.research-data/
+.integration/
+.env
+.env.*
+!.env.example
+*.dpapi
+*.pem
+*.key
+*.sqlite3*
+*.log
+__pycache__/
+*.pyc
+.venv/
+dist/
+
+# Local experiments, installer validation and disposable test directories
+/.qa*/
+/.verify-*/
+/.test-*/
+/.*-test-*/
+/.conda-inventory-*/
+/.disk-probe-*/
+/.task-lifecycle-*/
+/.pytest_cache/
+/.coverage
+/AI4Science-讨论记录.md
