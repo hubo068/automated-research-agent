@@ -4,13 +4,18 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      build_offline:
+        description: Build and verify both offline packages without publishing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   test:
@@ -37,17 +42,109 @@ jobs:
       - name: Check workbench JavaScript
         run: node --check public/app.js
       - name: Check release history
-        shell: python
-        run: |
-          import json
-          from pathlib import Path
-
-          version = Path("VERSION").read_text(encoding="utf-8-sig").strip()
-          history = json.loads(Path("CHANGELOG.json").read_text(encoding="utf-8-sig"))
-          if not version or history[0]["version"] != version or not history[0]["changes"]:
-              raise SystemExit("VERSION must match the latest nonempty CHANGELOG.json entry")
-          print(version)
+        run: python -B -X utf8 build_release.py --check
       - name: Run regression suite
         run: python -B -X utf8 -m unittest discover -s tests -v
       - name: Build and verify source integration ZIP
         run: python -B -X utf8 build_integration_bundle.py
+
+  package:
+    name: Build Windows x64 offline packages
+    needs: test
+    if: >-
+      (github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_offline)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    outputs:
+      display: ${{ steps.version.outputs.display }}
+      artifact: ${{ steps.version.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          architecture: x64
+      - name: Validate tag against VERSION and CHANGELOG.json
+        id: version
+        shell: python
+        run: |
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd()))
+          from build_release import release_info
+
+          tag = os.environ["GITHUB_REF_NAME"] if os.environ["GITHUB_EVENT_NAME"] == "push" else None
+          version, display, _ = release_info(tag=tag)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+              print(f"tag=v{version}", file=outputs)
+              print(f"display={display}", file=outputs)
+              print("artifact=offline-x64-" + os.environ["GITHUB_RUN_ATTEMPT"], file=outputs)
+      - name: Download the locked Windows wheels
+        run: >-
+          python -I -B -m pip --disable-pip-version-check download --no-input
+          --only-binary=:all: --require-hashes --index-url https://pypi.org/simple
+          --dest "$env:RUNNER_TEMP/cache/wheels" -r deploy/windows-runtime.lock
+      - name: Build and smoke-test the embedded runtime
+        run: >-
+          python -B -X utf8 build_windows_runtime.py
+          --cache "$env:RUNNER_TEMP/cache" --output "$env:RUNNER_TEMP/runtime"
+      - name: Build and verify both ZIPs, checksums and notes
+        env:
+          VERSION_TAG: ${{ steps.version.outputs.tag }}
+        run: >-
+          python -B -X utf8 build_release.py --tag "$env:VERSION_TAG"
+          --runtime "$env:RUNNER_TEMP/runtime" --output dist/release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.version.outputs.artifact }}
+          path: dist/release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish and verify GitHub Release
+    needs: package
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.package.outputs.artifact }}
+          path: release
+      - name: Check tag and publish verified files
+        working-directory: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DISPLAY_VERSION: ${{ needs.package.outputs.display }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]{2}$ ]]
+          [[ "$(gh api "repos/$GH_REPO/commits/$tag" --jq '.sha')" == "$GITHUB_SHA" ]]
+          files=("research-platform-integration-${tag#v}-offline-x64.zip"
+                 "research-platform-development-${tag#v}-offline-x64.zip"
+                 RELEASE_NOTES.md SHA256SUMS.txt)
+          sha256sum --check --strict SHA256SUMS.txt
+          for file in "${files[@]}"; do test -s "$file"; done
+          if ! gh release view "$tag" --json id > /dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --title "自动化科研平台 $DISPLAY_VERSION" \
+              --notes-file RELEASE_NOTES.md "${files[@]}"
+          fi
+          # Never overwrite a release on retry. Compare the actual downloadable bytes.
+          [[ "$(gh release view "$tag" --json isDraft --jq '.isDraft')" == false ]]
+          gh release download "$tag" --dir "$RUNNER_TEMP/verified"
+          for file in "${files[@]}"; do cmp "$file" "$RUNNER_TEMP/verified/$file"; done
+          (cd "$RUNNER_TEMP/verified" && sha256sum --check --strict SHA256SUMS.txt)
+          gh release view "$tag" --json url --jq '.url' >> "$GITHUB_STEP_SUMMARY"

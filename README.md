@@ -29,13 +29,28 @@ python -B -X utf8 -m unittest discover -s tests -v
 python -B -X utf8 build_integration_bundle.py
 ```
 
-自动化测试使用隔离的任务数据和模拟外部服务，无需配置个人令牌、大模型密钥或 SSH 口令。真实实验服务器联调、大模型调用、GPU 实验和离线安装升级仍需单独验证。工作流不会自动发布安装包。
+自动化测试使用隔离的任务数据和模拟外部服务，无需配置个人令牌、大模型密钥或 SSH 口令。真实实验服务器联调、大模型调用、GPU 实验和离线安装升级仍需单独验证。
 
 ### 版本号
 
 登录页品牌区和工作台左上角的平台标识下显示 `YYYY.MM.DD-NN（累计次数）`。点击版本号可查看完整更新历史，并按版本号或更新内容搜索。日期用北京时间，当日发布序号从 `01` 开始。累计次数从首个有日序号的发行版起每发布一版加 `1`，跨日延续，同一版本的各类安装包共用一次计数。例如 `2026.12.06-03（17）` 表示 2026 年 12 月 6 日第 3 版、累计第 17 版。
 
 发布前更新项目根目录的 `VERSION`，在 `CHANGELOG.json` 顶部追加本版更新并保留旧条目，再构建同版的本地开发包和跳板机升级包。安装包文件名和发布清单用日期与当日序号标识该版本。需要覆盖显示版本时，可向打包命令传入 `--version "2026.12.06-03（17）"`。
+
+### GitHub 自动发布
+
+普通分支推送和 Pull Request 只运行测试。准备发布时，在已提交且测试通过的版本上推送一个新的 `vYYYY.MM.DD-NN` 标签。标签省略累计次数。例如 48 版对应 `v2026.12.13-02`。以下 PowerShell 命令会从当前提交读取版本，请勿重复使用已发布的标签。
+
+```powershell
+git push origin main
+$tag = 'v' + ((git show HEAD:VERSION) -split '（')[0].Trim()
+git tag $tag HEAD
+git push origin "refs/tags/$tag"
+```
+
+标签触发两套系统的测试。通过后，Windows 构建任务校验标签、版本和最新更新记录，按 `deploy/windows-runtime.lock` 的版本及 SHA256 下载依赖，验证嵌入式 Python，生成并检查两个离线 ZIP。更新依赖时，请同步核对锁文件和运行时校验值。需要预演时，在 [Actions](https://github.com/hubo068/automated-research-agent/actions/workflows/ci.yml) 选择 **Run workflow**，勾选 **Build and verify both offline packages without publishing**，可在运行页面下载保留 7 天的构建产物。
+
+只有推送版本标签才会发布到 [GitHub Releases](https://github.com/hubo068/automated-research-agent/releases)。发布任务会检查标签仍指向通过测试的提交，上传联调包、开发包、`RELEASE_NOTES.md` 和 `SHA256SUMS.txt`，再下载比对全部附件。已发布的同名 Release 不会被覆盖。若已安装相同版本，无需再次执行更新。修正已发布的内容时请递增版本并推送新标签。
 
 ## 管理员登录
 
