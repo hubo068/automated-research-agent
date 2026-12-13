@@ -327,7 +327,13 @@ class GitHubRequests(unittest.TestCase):
         task.update(status="direction", guided={"stage": "choose", "directions": [direction]})
         workspace.tasks[task["id"]] = task
         workspace.search_direction_datasets(task["id"], {"directionId": "d1"})
-        while workspace.dataset_jobs and time.monotonic() < self.deadline:
+        # The worker removes the job and records its final message in the same
+        # critical section. Wait for both changes before reading the task.
+        while True:
+            with workspace.lock:
+                if not workspace.dataset_jobs:
+                    break
+            self.assertLess(time.monotonic(), self.deadline, "dataset lookup did not finish")
             time.sleep(.01)
         self.assertEqual(task["guided"]["datasetDiscovery"]["d1"]["status"], "ready")
         self.assertEqual(len(self.calls), 5)
