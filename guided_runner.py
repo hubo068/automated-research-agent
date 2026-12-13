@@ -156,7 +156,7 @@ def validate_datasets(rows, *, limit=16) -> list:
     if not isinstance(rows, list) or len(rows) > limit:
         raise ValueError(f"数据来源须为最多 {limit} 条记录。")
     normalized = []
-    seen = set()
+    seen = {}
     for item in rows:
         if not isinstance(item, dict):
             raise ValueError("数据来源记录格式不正确。")
@@ -165,10 +165,44 @@ def validate_datasets(rows, *, limit=16) -> list:
             raise ValueError("数据别名限 1 至 64 个英文字母、数字、点、短横线或下划线，须以字母或数字开头。")
         name = name.strip()
         if name.casefold() in seen:
-            raise ValueError("数据别名不能重复。")
-        seen.add(name.casefold())
+            raise ValueError(f"数据别名不能重复。请区分「{seen[name.casefold()]}」和「{name}」，仅大小写不同也会冲突。")
+        seen[name.casefold()] = name
         normalized.append({"name": name, "source": _validate_dataset_source(item.get("source"))})
     return normalized
+
+
+def execution_resource_inputs(prepared, bindings):
+    """Project many requirement bindings onto the single remote data directory."""
+    seen = {row["name"].casefold(): (row["name"], row["source"], "已选数据") for row in prepared}
+    resources, stages = [], {}
+    for binding in bindings:
+        [item] = validate_datasets([{"name": binding["id"], "source": binding["path"]}])
+        name, path = item["name"], item["source"]
+        kind = {"model": "模型", "video": "视频", "data": "数据集"}.get(binding.get("kind"), "自动资源")
+        key = name.casefold()
+        stage = binding.get("stage")
+        if key in seen:
+            old_name, old_path, old_kind = seen[key]
+            # Linux aliases are literal filenames. Never rename one behind generated code's back.
+            same_path = (path.startswith("/") and old_path.startswith("/")
+                         and posixpath.normpath(path) == posixpath.normpath(old_path))
+            if name != old_name or not same_path:
+                cause = "仅大小写不同" if name != old_name else "指向不同路径"
+                raise DatasetPreparationError(
+                    f"数据别名不能重复。{old_kind}「{old_name}」与{kind}「{name}」{cause}。"
+                    "请在数据与模型准备中核对来源。同一资产请统一别名和路径，不同资产请使用不同别名。")
+            # Direct inputs and unscoped resources are available from the first step.
+            if name in stages:
+                if stage not in STAGES:
+                    del stages[name]
+                elif STAGES.index(stage) < STAGES.index(stages[name]):
+                    stages[name] = stage
+            continue
+        seen[key] = name, path, kind
+        resources.append(item)
+        if stage in STAGES:
+            stages[name] = stage
+    return resources, stages
 
 
 _PROBE = CONDA_PROBE + r'''
@@ -1240,7 +1274,11 @@ def prepare_guided_models(settings, rows, resources, emit, stop, deadline, progr
     """Resolve each model before allocation, preserving successful checks if another one fails."""
     if not rows:
         return []
-    by_id = {entry["id"]: entry for entry in resources}
+    by_id = {}
+    for entry in resources:
+        # A later step can repeat the alias without its own file manifest.
+        if entry.get("files") or entry["id"] not in by_id:
+            by_id[entry["id"]] = entry
 
     def operation(client, send, abort, until):
         directory, task_id = _project_location(settings)
@@ -1492,9 +1530,13 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
         if ([row["name"] for row in prepared_datasets] != [row["name"] for row in datasets]
                 or any(not row["source"].startswith("/") for row in prepared_datasets)):
             raise DatasetPreparationError("已准备的数据与本轮数据清单不一致，请重新准备数据。")
-    resources = [{"name": row["id"], "source": row["path"]} for row in prepared_resources]
+    effective = datasets if prepared_datasets is None else prepared_datasets
+    resources, input_stages = execution_resource_inputs(effective, prepared_resources)
     media_timing = _prepared_media_timing(prepared_resources)
     inputs = validate_datasets(datasets + resources, limit=16 + RESOURCE_LIMIT)
+    shared = len(prepared_resources) - len(resources)
+    if shared:
+        _log(emit, f"已合并 {shared} 条别名和路径相同的实验输入，保留各步骤的资源绑定。")
     emit({"kind": "phase", "phase": "检查实验启动参数"})
     try:
         plan = validate_execution_plan(execution_plan, inputs)
@@ -1556,7 +1598,7 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
                 _write_sftp(sftp, timing_file, content)
                 run_environment["RESEARCH_MEDIA_TIMING_FILE"] = timing_file
                 media_identity["mediaTimingHash"] = hashlib.sha256(content.encode("ascii")).hexdigest()
-            prepared = datasets if prepared_datasets is None else prepared_datasets
+            prepared = effective
             check_datasets = datasets if prepared_datasets is None else []
             model_paths = dict(verified or {})
             files = bind_models(design["files"], model_paths) if verified is not None else design["files"]
@@ -1615,7 +1657,7 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
                                      "models": model_paths, "evaluationRoute": route, **media_identity},
                                     ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 workflow["commonIdentity"] = hashlib.sha256(common.encode("utf-8")).hexdigest()
-                workflow["inputStages"] = {row["id"]: row["stage"] for row in prepared_resources if row.get("stage") in STAGES}
+                workflow["inputStages"] = input_stages
             config = {"requirements": design["requirements"], "datasets": prepared + resources, "runEnvironment": run_environment,
                       "workflow": workflow}
             _write_sftp(sftp, posixpath.join(run_dir, ".research-launcher.py"), _LAUNCHER)

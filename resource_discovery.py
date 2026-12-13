@@ -429,7 +429,7 @@ def resolve_requirements(proposal, catalog, datasets, *, cited_material, require
         ref = _reference(url)
         if ref and COMMIT.fullmatch(ref[3]):
             fixed.setdefault(ref[:3], set()).add(ref[3])
-    manifest, missing, seen, checked = [], [], set(), set()
+    manifest, missing, seen, checked = [], [], {}, set()
     handled = {intent["id"] for intent in required_rows if intent.get("alias") and
                (bound := selected.get(intent["alias"].casefold())) and bound["source"].startswith("/")}
     for row in requirements:
@@ -443,8 +443,13 @@ def resolve_requirements(proposal, catalog, datasets, *, cited_material, require
         if intent and intent.get("alias"):
             alias = intent["alias"]
         quote_text = " ".join(str(row.get("evidence") or "").split())[:300]
-        if kind not in RESOURCE_KINDS or not isinstance(alias, str) or not ALIAS.fullmatch(alias) or alias.casefold() in seen:
+        if kind not in RESOURCE_KINDS or not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError("实验资源类型或别名无效。")
+        # Distinct steps may explicitly request one model. The workbench verifies
+        # the repository and path before exposing a shared alias to the runner.
+        shared_model = kind == "model" and intent and intent.get("alias") == alias
+        if alias.casefold() in seen and not (shared_model and seen[alias.casefold()] == alias):
+            raise ValueError(f"实验资源别名「{alias}」重复，请为不同资源指定不同别名。")
         if len(quote_text) < 6 or quote_text.casefold() not in normalized:
             if intent:
                 quote_text = intent["detail"]
@@ -453,7 +458,7 @@ def resolve_requirements(proposal, catalog, datasets, *, cited_material, require
             else:
                 quote_text = "上轮实验明确要求此资源。"
         label = intent["label"] if intent else " ".join(str(row.get("label") or alias).split())[:140]
-        seen.add(alias.casefold())
+        seen[alias.casefold()] = alias if shared_model else None
         checked.add(kind)
         if intent:
             handled.add(requirement_id)

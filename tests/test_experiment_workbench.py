@@ -1,11 +1,15 @@
+import json
 import shutil
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import server
+import guided_runner
+from test_guided_dataset_preparation import FakeSFTP
 
 
 ENTRY = """import argparse
@@ -232,6 +236,137 @@ class ExperimentWorkbenchTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0]["preparedModels"], {repo: path, alias: path})
             [resource] = run.call_args.kwargs["prepared_resources"]
             self.assertEqual((resource["id"], resource["path"], resource["stage"]), (alias, path, "run"))
+
+    def test_exit_69_recovery_reuses_both_pinned_models_under_their_original_aliases(self):
+        guided = self.task["guided"]
+        guided.update(baselineReproduction={"status": "skipped"}, environment={"pythonExecutable": "/usr/bin/python3"})
+        names = {"qwen3_embedding_06b": "Qwen/Qwen3-Embedding-0.6B", "qwen3_vl_8b_instruct": "Qwen/Qwen3-VL-8B-Instruct"}
+        pinned = [{"id": name, "kind": "model", "repoId": repo, "revision": "c"*40, "entry": "",
+                   "label": name, "source": "https://huggingface.co/" + repo} for name, repo in names.items()]
+        detail = json.dumps({"requirements": [
+            {"role": "model", "label": name, "alias": name, "stage": "freeze",
+             "detail": "需要指定版本的 config.json 和本地 safetensors 权重"} for name in names]})
+        sftp = FakeSFTP(self.workspace.data_dir)
+        sftp.mkdir("/experiments")
+        deployments = []
+
+        def check(settings, rows, *args, **kwargs):
+            for row in rows:
+                row.update(status="ready", serverPath="/assets/" + row["aliases"][0], revision="c"*40)
+            return rows
+
+        def ssh(settings, emit, stop, deadline, operation, label, **kwargs):
+            return operation(SimpleNamespace(open_sftp=lambda: sftp), emit, stop, deadline)
+
+        def experiment(client, command, emit, abort, deadline):
+            configs = sftp.path("/experiments").glob("r-*/attempt-*/.research-config.json")
+            config = next(path for path in configs if path not in deployments)
+            deployments.append(config)
+            emit({"kind": "log", "message": emit.__self__.marker + '{"kind":"allocation","gpu":null}'})
+            emit({"kind": "log", "message": guided_runner.RUN_MARKER})
+            if len(deployments) == 1:
+                emit({"kind": "log", "message": "Experiment blocked: " + detail})
+                return 69
+            return 0
+
+        with (
+            patch.object(server.threading, "Thread", side_effect=self.pending_thread),
+            patch.object(server, "prepare_guided_datasets", return_value=(guided["datasets"], [])),
+            patch.object(server, "discover_catalog", return_value=([], [], [])),
+            patch.object(server, "plan_experiment_resources", return_value={"requirements": []}),
+            patch.object(server, "prepare_guided_models", side_effect=check),
+            patch.object(self.workspace, "_design_guided_experiment", side_effect=self.generate) as generate,
+            patch.object(guided_runner, "_protected_ssh", ssh),
+            patch.object(guided_runner, "_select_python", return_value=guided["environment"]),
+            patch.object(guided_runner, "_stream_ssh", experiment),
+        ):
+            with patch.object(server, "resolve_requirements", return_value=(pinned, [])):
+                self.workspace._dispatch()
+                self.execute_pending()
+            guided = self.task["guided"]
+            guided["resourcesUsedByDesign"] = server._resources_used_by_design(guided["automaticResources"])
+            self.workspace.update_candidate_implementation(self.task_id, {"action": "run"})
+            self.execute_pending()
+            self.assertEqual(len(deployments), 2, self.task.get("decision"))
+            generate.assert_called_once()
+            first, retry = [json.loads(p.read_text(encoding="utf-8")) for p in deployments]
+            self.assertEqual(first["datasets"], retry["datasets"])
+            self.assertEqual([row["name"] for row in retry["datasets"]], ["questions.json", *names])
+            bindings = json.loads(retry["runEnvironment"]["RESEARCH_RESOURCE_BINDINGS"])
+            self.assertCountEqual(bindings.values(), names)
+            self.assertEqual(self.task["attempt"], 1)
+
+    def test_49_retry_shares_a_model_across_requirements_without_regenerating_code(self):
+        guided = self.task["guided"]
+        guided.update(stage="finished", design=DESIGN.copy(), baselineReproduction={"status": "skipped"})
+        alias = "qwen3_vl_8b_instruct"
+        detail = json.dumps({"requirements": [{"role": "model", "alias": alias, "stage": step}
+                                             for step in ("report", "run")]})
+        server._capture_input_requirements(guided, detail)
+        requirements = guided["inputRequirements"]["requirements"]
+        proposal = {"requirements": [{"kind": "model", "requirementId": req["id"]} for req in requirements]}
+        self.task.update(status="decision", decision=server.decision_for(self.task, "数据别名不能重复。"))
+
+        def check(settings, rows, resources, emit, stop, until, progress, *, policy):
+            [row] = rows
+            row.update(status="ready", serverPath="/assets/net", revision="c" * 40)
+            return rows
+
+        with (
+            patch.object(server.threading, "Thread", side_effect=self.pending_thread),
+            patch.object(server, "prepare_guided_datasets", return_value=(guided["datasets"], [])),
+            patch.object(server, "discover_catalog", return_value=([], [], [])),
+            patch.object(server, "plan_experiment_resources", return_value=proposal),
+            patch.object(server, "prepare_guided_models", side_effect=check),
+            patch.object(self.workspace, "_design_guided_experiment") as generate,
+            patch.object(server, "run_generated", return_value=1) as run,
+        ):
+            self.workspace.decide(self.task_id, {"option": "revise"})
+            self.execute_pending()
+            self.assertEqual(self.task["guided"]["stage"], "candidate_review", self.task.get("decision"))
+            self.workspace.update_candidate_implementation(self.task_id, {"action": "run"})
+            self.execute_pending()
+            generate.assert_not_called()
+            run.assert_called_once()
+            kwargs = run.call_args.kwargs
+            bindings = kwargs["prepared_resources"]
+            self.assertEqual({row["requirementId"] for row in bindings}, {row["id"] for row in requirements})
+            self.assertEqual(server.execution_resource_inputs(kwargs["prepared_datasets"], bindings),
+                             ([{"name": alias, "source": "/assets/net"}], {alias: "run"}))
+
+    def test_conflicting_models_cannot_overwrite_one_another_by_alias(self):
+        resources = [{"id": "backbone", "kind": "model", "repoId": repo} for repo in ("group/one", "group/two")]
+        with patch.object(server, "prepare_guided_models") as prepare:
+            with self.assertRaisesRegex(server.DatasetPreparationError, "backbone"):
+                self.workspace._check_models(self.task_id, self.task["guided"], resources, {},
+                                             threading.Event(), 30, policy="auto")
+            prepare.assert_not_called()
+
+    def test_conflicting_dataset_and_model_stop_during_preparation(self):
+        guided = self.task["guided"]
+        source = guided["datasets"]
+        alias = source[0]["name"]
+        missing = [{"kind": "model", "alias": alias, "required": True, "label": "模型", "evidence": "模型: lab/net"}]
+
+        def check(settings, rows, *args, **kwargs):
+            [row] = rows
+            row.update(status="ready", serverPath="/assets/net")
+            return rows
+
+        with (
+            patch.object(server.threading, "Thread", side_effect=self.pending_thread),
+            patch.object(server, "prepare_guided_datasets", return_value=(source, [])),
+            patch.object(self.workspace, "_resolve_guided_resources", return_value=([], missing)),
+            patch.object(server, "prepare_guided_models", side_effect=check),
+            patch.object(server, "run_generated") as run,
+        ):
+            self.workspace._dispatch()
+            self.execute_pending()
+            self.assertEqual(guided["stage"], "data_error")
+            self.assertIn(alias, guided["error"])
+            self.assertIn("不同路径", guided["error"])
+            self.assertFalse(guided["lastExperiment"]["executionReached"])
+            run.assert_not_called()
 
     def test_model_auto_download_is_persisted_and_mirror_must_be_a_public_origin(self):
         with self.assertRaises(server.InputError):

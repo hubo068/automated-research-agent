@@ -200,6 +200,64 @@ class DatasetPreparationTests(unittest.TestCase):
             self.assertNotEqual(prepared[0]["source"], prepared[1]["source"])
             self.assertTrue(all(row["source"] != "/assets/train.json" for row in prepared))
 
+    def test_shared_aliases_deploy_once_with_all_requirements_and_earliest_stage(self):
+        from test_experiment_workflow import DESIGN, PLAN, DATASETS
+
+        with tempfile.TemporaryDirectory(prefix=".dataset-test-", dir=Path.cwd()) as temp:
+            sftp = FakeSFTP(Path(temp))
+            sftp.mkdir("/experiments")
+            settings = {"taskId": "2" * 32, "attempt": 1, "remoteHost": "lab.example.org",
+                        "remoteUser": "researcher", "codeDir": "/experiments", "assetRoot": "/assets",
+                        "preparedModels": {"backbone": "/assets/model"}}
+            prepared = [dict(row, source="/assets/" + row["name"]) for row in DATASETS]
+            resources = [
+                {"id": "backbone", "kind": "model", "path": "/assets/model", "requirementId": "evaluate", "stage": "report"},
+                {"id": "backbone", "kind": "model", "path": "/assets/model/", "requirementId": "predict", "stage": "run"},
+                {"id": prepared[0]["name"], "kind": "data", "path": prepared[0]["source"],
+                 "requirementId": "labels", "stage": "report"},
+            ]
+
+            def ssh(settings, emit, stop, deadline, operation, label, *, runs_process=True):
+                return operation(SimpleNamespace(open_sftp=lambda: sftp), emit, stop, deadline)
+
+            args = {}
+
+            def experiment(client, command, emit, abort, deadline):
+                config = next(sftp.path("/experiments").glob("r-*/attempt-*/.research-config.json"))
+                args.update(json.loads(config.read_text(encoding="utf-8")))
+                emit({"kind": "log", "message": guided_runner.RUN_MARKER})
+                done = json.dumps({"step": "report", "state": "completed"})
+                emit({"kind": "log", "message": args["workflow"]["eventMarker"] + done})
+                return 0
+
+            with patch.object(guided_runner, "_protected_ssh", ssh), \
+                 patch.object(guided_runner, "_stream_ssh", experiment):
+                sources = [dict(row, source="https://data.example.org/" + row["name"]) for row in DATASETS]
+                self.assertEqual(guided_runner.run_generated(
+                    settings, DESIGN, sources, lambda _: None, threading.Event(), 30,
+                    execution_plan=PLAN, prepared_datasets=prepared, prepared_resources=resources,
+                    environment={"pythonExecutable": "/usr/bin/python3"}), 0)
+            self.assertEqual(args["datasets"], [*prepared, {"name": "backbone", "source": "/assets/model"}])
+            self.assertEqual(args["workflow"]["inputStages"], {"backbone": "run"})
+            self.assertEqual(json.loads(args["runEnvironment"]["RESEARCH_RESOURCE_BINDINGS"]),
+                             {"labels": prepared[0]["name"], "predict": "backbone", "evaluate": "backbone"})
+            self.assertEqual(json.loads(args["runEnvironment"]["RESEARCH_MODEL_PATHS"]), settings["preparedModels"])
+
+    def test_conflicting_resource_aliases_name_both_inputs_before_ssh(self):
+        from test_experiment_workflow import DESIGN
+
+        datasets = [{"name": "assets", "source": "/private/data"}]
+        for alias, path in [("assets", "/private/model"), ("Assets", "/private/data")]:
+            with self.subTest(alias=alias), patch.object(guided_runner, "_protected_ssh") as ssh:
+                with self.assertRaises(guided_runner.DatasetPreparationError) as error:
+                    guided_runner.run_generated({}, DESIGN, datasets, lambda _: None, threading.Event(), 30,
+                                                prepared_datasets=datasets,
+                                                prepared_resources=[{"id": alias, "kind": "model", "path": path}])
+                for part in ("assets", alias, "数据", "模型"):
+                    self.assertIn(part, str(error.exception))
+                self.assertNotIn("/private", str(error.exception))
+                ssh.assert_not_called()
+
     def test_selected_public_sources_are_staged_before_python_and_used_by_a_single_step(self):
         with tempfile.TemporaryDirectory(prefix=".dataset-test-", dir=Path.cwd()) as temp:
             sftp = FakeSFTP(Path(temp))

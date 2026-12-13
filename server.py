@@ -46,7 +46,7 @@ from model_assets import model_requirements, repo_id
 from model_transfer import mirror_url
 from guided_runner import (prepare_guided_models, ASSET_PREPARATION_PHASE, DATASET_PREPARATION_PHASE, DatasetPreparationError,
                            ExecutionPlanError, GuidedRunError, prepare_guided_datasets, prepare_guided_resources,
-                           prepare_route_media,
+                           execution_resource_inputs, prepare_route_media,
                            probe_conda_environments, probe_disk_space,
                            probe_environment, run_generated,
                            search_remote_files, validate_datasets, validate_design)
@@ -2889,6 +2889,13 @@ class Workspace:
 
     def _check_models(self, task_id, guided, resources, settings, stop, deadline, *, policy):
         rows = model_requirements(guided, resources)
+        # A binding is looked up by alias. Two repositories must never claim it.
+        owners = {}
+        for row in rows:
+            for alias in row["resourceIds"]:
+                if owners.setdefault(alias, row["repoId"]) != row["repoId"]:
+                    raise DatasetPreparationError(
+                        f"模型别名「{alias}」对应多个模型来源。请核对模型仓库和本地绑定，为不同模型使用不同别名。")
         previous = {r["key"]: r for r in guided.get("modelAssets", [])}
         for row in rows:
             old = previous.get(row["key"], {})
@@ -2920,12 +2927,16 @@ class Workspace:
         guided["modelAssets"] = rows
         settings["preparedModels"] = {name: m["serverPath"] for m in rows if m["status"] == "ready"
                                       for name in (m["repoId"], *m.get("aliases", []))}
+        model_inputs = {(r["id"], r["kind"]) for r in resources}
         for m in rows:
             if m["status"] != "ready":
                 continue
             for binding in settings.get("preparedResources") or []:
-                if binding["id"] in m.get("resourceIds", []):
+                if (binding["id"] in m.get("resourceIds", [])
+                        and (binding["id"], binding.get("kind")) in model_inputs):
                     binding.update(path=m["serverPath"], revision=m.get("revision", ""))
+        if settings.get("preparedResources"):
+            execution_resource_inputs(settings.get("preparedDatasets") or [], settings["preparedResources"])
         return rows
 
     def update_candidate_implementation(self, task_id, body):
@@ -3839,7 +3850,8 @@ class Workspace:
             self._save()
         return manifest, list(missing)
 
-    def _store_resource_bindings(self, task_id, resources, bindings, *, complete, missing=None):
+    def _store_resource_bindings(self, task_id, resources, bindings, *, complete, missing=None, prepared=()):
+        execution_resource_inputs(prepared, bindings)
         results = {row["id"]: row for row in bindings}
         with self.lock:
             task = self._task(task_id)
@@ -4167,7 +4179,8 @@ class Workspace:
                 blocking = ([row for row in missing if row.get("kind") not in WORKFLOW_EXECUTION_RESOURCES
                              or (row.get("kind") == "model" and (row.get("required") or row.get("requirementId")))]
                             if workflow_enabled else missing)
-                self._store_resource_bindings(task_id, all_resources, bindings, complete=not blocking, missing=missing)
+                self._store_resource_bindings(task_id, all_resources, bindings, complete=not blocking, missing=missing,
+                                              prepared=prepared)
                 if blocking:
                     labels = "、".join(row["label"] for row in blocking)
                     raise DatasetPreparationError(f"实验资源尚未核实：{labels}。可在任务详情查看已绑定资源和待准备项。")
