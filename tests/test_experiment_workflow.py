@@ -338,8 +338,13 @@ p.parse_args()
                 asset = Path(temp)
                 child = asset / "video.mp4"
                 child.write_bytes(b"old")
+                # The checkpoint uses file metadata. Two same-size writes can
+                # share one filesystem clock tick on a fast Windows runner.
+                original = child.stat()
                 identity = namespace["checkpoint_asset_identity"](asset)
+                self.assertEqual(namespace["checkpoint_asset_identity"](asset), identity)
                 child.write_bytes(b"new")
+                os.utime(child, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
                 self.assertNotEqual(namespace["checkpoint_asset_identity"](asset), identity)
 
 
