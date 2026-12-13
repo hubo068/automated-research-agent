@@ -158,7 +158,7 @@ class ExperimentWorkbenchTests(unittest.TestCase):
             run.assert_not_called()
             self.workspace.update_candidate_implementation(self.task_id, {"action": "run"})
             self.execute_pending()
-            self.assertEqual(events, [("lab/model", "auto"), ("lab/model", "lookup"), ("lab/model", "verify")])
+            self.assertEqual(events, [("lab/model", "auto"), ("lab/model", "lookup"), ("lab/model", "auto")])
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0]["preparedModels"], {"lab/model": "/models/local"})
             self.assertEqual(self.task["attempt"], 1)
@@ -192,6 +192,56 @@ class ExperimentWorkbenchTests(unittest.TestCase):
             self.assertEqual(guided["candidateImplementation"]["status"], "ready")
             self.assertTrue(self.workspace._can_prepare_models(self.task))
             run.assert_not_called()
+
+    def test_model_alias_is_bound_to_the_input_contract_before_run(self):
+        source = self.task["guided"]["datasets"]
+        alias = "qwen3_vl_8b_instruct"
+        repo = "Qwen/Qwen3-VL-8B-Instruct"
+        path = "/assets/models/" + repo + "/" + "c"*40
+        missing = [{"kind": "model", "alias": alias, "label": "视觉模型", "required": True,
+                    "evidence": "协议所需模型", "requirementId": "req1", "stage": "run"}]
+        def check(settings, rows, resources, emit, stop, until, progress, *, policy):
+            [row] = rows
+            self.assertEqual(row["repoId"], repo)
+            self.assertEqual(row["aliases"], [alias])
+            self.assertNotIn("gpuAllocation", self.task)
+            row.update(status="ready", serverPath=path, revision="c"*40, source="https://huggingface.co/" + repo)
+            return rows
+        with (
+            patch.object(server.threading, "Thread", side_effect=self.pending_thread),
+            patch.object(server, "prepare_guided_datasets", return_value=(source, [])),
+            patch.object(server, "prepare_guided_resources", return_value=([], [])),
+            patch.object(server, "prepare_guided_models", side_effect=check),
+            patch.object(self.workspace, "_resolve_guided_resources", return_value=([], missing)),
+            patch.object(self.workspace, "_design_guided_experiment", side_effect=self.generate),
+            patch.object(server, "run_generated", return_value=1) as run,
+        ):
+            self.workspace._dispatch()
+            self.execute_pending()
+            guided = self.task["guided"]
+            self.assertEqual(guided["stage"], "baseline_review")
+            self.assertEqual(guided["missingResources"], [])
+            [row] = guided["automaticResources"]
+            self.assertEqual((row["id"], row["repoId"], row["revision"]), (alias, repo, "c"*40))
+            self.workspace.update_baseline_reproduction(self.task_id, {"action": "skip"})
+            self.execute_pending()
+            run.assert_not_called()
+            self.workspace.update_candidate_implementation(self.task_id, {"action": "run"})
+            self.execute_pending()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0]["preparedModels"], {repo: path, alias: path})
+            [resource] = run.call_args.kwargs["prepared_resources"]
+            self.assertEqual((resource["id"], resource["path"], resource["stage"]), (alias, path, "run"))
+
+    def test_model_auto_download_is_persisted_and_mirror_must_be_a_public_origin(self):
+        with self.assertRaises(server.InputError):
+            self.workspace.update_settings({"modelMirror": "https://127.0.0.1"})
+        with self.assertRaises(server.InputError):
+            self.workspace.update_settings({"modelAutoDownload": "true"})
+        self.workspace.update_settings({"modelAutoDownload": False, "modelMirror": "https://models.example.org/"})
+        settings = self.workspace._task_settings()
+        self.assertIs(settings["modelAutoDownload"], False)
+        self.assertEqual(settings["modelMirror"], "https://models.example.org")
 
     def test_optional_execution_assets_do_not_prevent_code_review_or_bypass_required_run_inputs(self):
         source = self.task["guided"]["datasets"]

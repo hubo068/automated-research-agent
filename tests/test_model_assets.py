@@ -69,7 +69,8 @@ class ModelAssetTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(expected, json.loads(result.stdout.decode().split("ASSET_CHECK ")[1])["error"])
 
-    def test_public_commit_and_gated_repo(self):
+    @patch("model_hub.available", return_value=False)
+    def test_public_commit_and_gated_repo(self, _available):
         entries = [{"type": "file", "path": path, "size": 30, "oid": "b" * 40}
                    for path in ("model.safetensors", "pytorch_model.bin", "config.json", "tokenizer.json", "remote.py")]
         meta = {"sha": PIN, "siblings": [{"rfilename": f["path"]} for f in entries]}
@@ -103,7 +104,7 @@ class ModelAssetTests(unittest.TestCase):
                     return {"freeBytes": free}
                 self.assertTrue(remote.path(remote.normalize(path)).is_dir())
                 return {"bytes": 44, "load": "CPU 离线加载通过"}
-            def transfer(item, channel, dest, send, abort, until):
+            def transfer(item, channel, dest, send, abort, until, **kwargs):
                 path = posixpath.join(dest, item["name"])
                 channel.path(path).write_bytes(body[item["path"]])
                 return path
@@ -113,8 +114,11 @@ class ModelAssetTests(unittest.TestCase):
             with (patch.object(guided_runner, "_protected_ssh", ssh),
                   patch.object(guided_runner, "check_remote", probe),
                   patch.object(guided_runner, "public_model", return_value=resource) as resolve,
-                  patch.object(guided_runner, "stage_dataset_relay", side_effect=transfer) as relay):
+                  patch.object(guided_runner, "stage_model_file", side_effect=transfer) as relay):
                 self.assertIn("空间不足", run()["message"])
+                relay.assert_not_called()
+                free = sum(map(len, body.values())) - 1
+                self.assertEqual(run()["reasonCode"], "MODEL_DISK_FULL")
                 relay.assert_not_called()
                 free = 10**8
                 first = run()

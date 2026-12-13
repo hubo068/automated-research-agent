@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import posixpath
+import os
 import re
 import shlex
 import stat
@@ -25,7 +26,10 @@ from gpu_resources import GpuCommand, GpuResourceError
 from media_annotations import extract_media_requirements
 from media_validation import MEDIA_PROBE_CUTOFF, MEDIA_PROBE_RESULT, media_probe_command, media_probe_source
 from asset_catalog import publish_asset
-from model_assets import bind_models, public_model, repo_id
+import model_hub
+from model_assets import bind_models, bind_arguments, model_files, public_model, repo_id
+from model_hub import ModelFailure
+from model_transfer import partial, retry, stage_model_file
 from model_check import check_remote
 from model_reuse import model_search_targets, reuse_model_files, _matches_model
 from asset_reuse import prepare_shared_asset_root
@@ -1262,120 +1266,200 @@ def prepare_guided_models(settings, rows, resources, emit, stop, deadline, progr
             project = _create_project(sftp, directory, task_id)
             root = _asset_directory(settings, project)
             scope = (settings.get("remoteHost"), settings.get("remotePort", 22), settings.get("remoteUser"))
-            targets = [{"kind": "model", "terms": [r["repoId"].split("/")[1]], "extension": "", "aliases": [],
-                        "repoIds": [r["repoId"]]} for r in rows if repo_id(r["repoId"]) and not r.get("manualPath")
-                       and not r.get("priorPath") and not r.get("issue")]
-            candidates = _prepare_inputs(settings, sftp, project, [], targets, send, abort, until)[1] if targets else []
+            candidates = None
+
+            def local_models(row, pin):
+                nonlocal candidates
+                repo = row["repoId"]
+                if row.get("manualPath"):
+                    yield row["manualPath"], "研究者指定", ""
+                    return
+                if row.get("priorPath"):
+                    yield row["priorPath"], "已绑定模型", pin
+                if not repo_id(repo) or "checkpoint" in row["components"] or policy == "download":
+                    return
+                # Distinct local versions are not interchangeable.
+                folder = posixpath.join(root, "models", repo)
+                matches = {}
+                try:
+                    for index, entry in enumerate(sftp.listdir_iter(folder, read_aheads=1)):
+                        if index >= 128:
+                            raise ModelFailure("MODEL_AMBIGUOUS", "模型版本较多，请指定准确路径。")
+                        if re.fullmatch("[0-9a-f]{40}", entry.filename) and (not pin or pin == entry.filename):
+                            view = posixpath.join(folder, entry.filename)
+                            if sftp.normalize(view).startswith(sftp.normalize(root).rstrip("/") + "/"):
+                                matches[view] = entry.filename
+                except (TimeoutError, InterruptedError):
+                    raise
+                except OSError:
+                    pass
+                if len(matches) > 1:
+                    raise ModelFailure("MODEL_AMBIGUOUS", "找到多个版本，请指定所需提交或服务器路径。")
+                for path, commit in matches.items():
+                    yield path, "共享资产", commit
+                if candidates is None:
+                    targets = [{"kind": "model", "terms": [r["repoId"].split("/")[1]], "extension": "", "aliases": [],
+                                "repoIds": [r["repoId"]]} for r in rows if repo_id(r["repoId"]) and not r.get("manualPath")
+                               and not r.get("issue")]
+                    candidates = _prepare_inputs(settings, sftp, project, [], targets, send, abort, until)[1]
+                for hub in (True, False):
+                    hits = {c["path"]: posixpath.basename(c["path"]) if hub else "" for c in candidates
+                            if bool(c.get("cachedRevision")) == hub and _matches_model(repo, c, qualified_only=True)
+                            and (not pin or hub and posixpath.basename(c["path"]) == pin)}
+                    if len(hits) > 1:
+                        raise ModelFailure("MODEL_AMBIGUOUS", "存在多个匹配的本地快照，请指定服务器路径。")
+                    for path, version in hits.items():
+                        yield path, "Hugging Face 缓存" if hub else "服务器目录", version
+
+            def prepare_remote(row, resource, log):
+                repo = row["repoId"]
+                if not repo_id(repo) or "checkpoint" in row["components"]:
+                    raise ModelFailure("MODEL_REPOSITORY_UNRESOLVED", "无法核实仓库 ID，请明确组织/模型名或指定服务器路径。")
+                log("本地没有可用副本，正在获取固定版本和文件清单。")
+                log("Hugging Face 官方客户端" + ("可用" if model_hub.available() else "未安装，使用公开 API") +
+                    "，工作台专用认证" + ("已配置" if os.environ.get("RESEARCH_HF_TOKEN") else "未配置（匿名）") + "。")
+                if not resource or not resource.get("files"):
+                    for attempt in range(4):
+                        try:
+                            resource = public_model(row, abort, until)
+                            break
+                        except ModelFailure as error:
+                            retry(error, attempt, send, abort, until)
+                        except (TimeoutError, InterruptedError):
+                            raise
+                        except (KeyError, TypeError, RuntimeError, OSError, ValueError):
+                            raise ModelFailure("HF_MANIFEST_INVALID") from None
+                pin = resource["revision"]
+                if (not re.fullmatch(r"[0-9a-f]{40}", pin) or resource.get("repoId") != repo
+                        or re.fullmatch(r"[0-9a-f]{40}", row["requested"]) and row["requested"] != pin
+                        or resource.get("provider") != "huggingface" or row.get("pinned", pin) != pin):
+                    raise ModelFailure("HF_MANIFEST_INVALID")
+                files = model_files(row, resource["files"])
+                resource = dict(resource, files=files, repoKind="model")
+                total = sum(f["size"] for f in files)
+                base = prepare_shared_asset_root(sftp, root, abort, until, create=True)
+                row.update(revision=pin, source=resource["source"], origin="固定版本", totalFiles=len(files),
+                           bytes=total, status="downloading", message="核对已缓存文件和剩余空间", completedFiles=0)
+                progress(rows)
+                log(f"固定版本 {pin}，共 {len(files)} 个文件、{total:,} 字节。正在核验文件缓存和磁盘空间。")
+
+                def space(folder, missing):
+                    size = sum(f["size"] - partial(sftp, folder, f)[1] for f in missing)
+                    row.update(probe(base, {"space": True}))
+                    row["requiredBytes"] = size
+                    log(f"复用 {len(files) - len(missing)} 个，缺失 {len(missing)} 个。需 {size:,} 字节，可用 {row['freeBytes']:,} 字节。")
+                    progress(rows)
+                    if size > row["freeBytes"]:
+                        raise ModelFailure("MODEL_DISK_FULL")
+
+                def transfer(item, channel, destination, forward, cancel, limit):
+                    name, size = item["path"], item["size"]
+                    if size - partial(channel, posixpath.dirname(destination), item)[1] > probe(base, {"space": True})["freeBytes"]:
+                        raise ModelFailure("MODEL_DISK_FULL")
+                    last = 0
+                    def report(stage, count):
+                        nonlocal last
+                        now = time.monotonic()
+                        if now - last < 3 and count != size:
+                            return
+                        last = now
+                        message = f"{stage} · {name} · {count:,} / {size:,} 字节"
+                        row.update(currentFile=name, fileBytes=size, transferredBytes=count, message=message)
+                        progress(rows)
+                        log(message)
+                    report("准备下载", 0)
+                    return stage_model_file(item, channel, destination, forward, cancel, limit,
+                        repo=repo, pin=pin, verify_large=verify_large, report=report, mirror=settings.get("modelMirror", ""))
+
+                def completed(count):
+                    row["completedFiles"] = count
+                    progress(rows)
+
+                [binding] = stage_resolved_resources(sftp, [resource], project, stage_file=transfer,
+                    emit=send, stop=abort, deadline=until, asset_root=root, cache_scope=scope,
+                    verify_large=verify_large, file_progress=completed, preflight=space)
+                row.update(serverPath=binding["path"], reusedFiles=binding["reusedFiles"], downloadedFiles=binding["downloadedFiles"])
+                return binding["path"]
+
             for row in rows:
                 if not _checkpoint(abort, until):
                     return STOPPED
                 repo = row["repoId"]
-                row.update(status="checking", message="核对本地模型与版本")
+                allowed = policy == "download" or policy == "auto" and settings.get("modelAutoDownload", True)
+                row.update(status="checking", message="核对本地模型与版本", autoDownload=allowed)
                 progress(rows)
-                try:
-                    if row["issue"]:
-                        raise ValueError(row["issue"])
-                    pin = row.get("pinned") or row["requested"]
-                    resource = by_id.get(row.get("resourceId"))
-                    path = row.get("manualPath") or row.get("priorPath")
-                    origin = "研究者指定" if row.get("manualPath") else "已绑定模型"
-                    hub = False
-                    if not path and repo_id(repo) and policy != "download" and "checkpoint" not in row["components"]:
-                        matches = {}
-                        # Versioned views are named by the provider commit, not by a fuzzy leaf match.
-                        folder = posixpath.join(root, "models", repo)
-                        try:
-                            for index, entry in enumerate(sftp.listdir_iter(folder, read_aheads=1)):
-                                if index >= 128:
-                                    raise ValueError("模型版本较多，请指定准确路径。")
-                                if re.fullmatch("[0-9a-f]{40}", entry.filename) and (not pin or pin == entry.filename):
-                                    view = posixpath.join(folder, entry.filename)
-                                    if sftp.normalize(view).startswith(sftp.normalize(root).rstrip("/") + "/"):
-                                        matches[view] = entry.filename
-                        except (TimeoutError, InterruptedError):
-                            raise
-                        except OSError:
-                            pass
-                        if not matches and not pin:
-                            matches = {c["path"]: "" for c in candidates if not c.get("cachedRevision")
-                                       and _matches_model(repo, c, qualified_only=True)}
-                        if not matches:
-                            matches = {c["path"]: posixpath.basename(c["path"]) for c in candidates
-                                       if c.get("cachedRevision") and _matches_model(repo, c, qualified_only=True)
-                                       and (not pin or posixpath.basename(c["path"]) == pin)}
-                            hub = bool(matches)
-                        if len(matches) > 1:
-                            raise ValueError("找到多个可用版本，请指定服务器路径。")
-                        if matches:
-                            path, pin = next(iter(matches.items()))
-                            origin = "Hugging Face 缓存" if hub else "共享资产"
-                    if path:
-                        if origin == "共享资产":
-                            row["catalogPath"] = path
-                        row.update(serverPath=path, origin=origin, revision=pin if not row.get("manualPath") else "")
-                        if row.get("manualPath") and pin and re.fullmatch("[0-9a-f]{40}", pin):
-                            if posixpath.basename(path) != pin and not resource:
-                                raise ValueError("指定目录未标明所需提交版本，请核对后选择对应快照。")
-                            if resource and resource.get("files"):
-                                from resource_cache import _exact_bytes
-                                for file in resource["files"]:
-                                    target = posixpath.join(path, file["path"])
-                                    size = sftp.stat(target).st_size
-                                    if size != file.get("size") or not _exact_bytes(sftp, target, size, file, abort, until, verify_large):
-                                        raise ValueError("指定目录的文件与已固定版本不一致。")
-                            row["revision"] = pin
-                    else:
-                        if policy in ("lookup", "verify"):
-                            raise ValueError("未找到已核实的服务器副本，可指定路径或下载缺失模型。")
-                        if resource is None or not resource.get("files"):
-                            try:
-                                resource = public_model(row, abort, until)
-                            except (TimeoutError, InterruptedError):
-                                raise
-                            except (KeyError, TypeError, RuntimeError, OSError, ValueError) as error:
-                                if isinstance(error, ValueError) and str(error).startswith(("未找到", "请指定", "模型文件")):
-                                    raise
-                                raise ValueError("无法核实公开模型版本，请检查网络、受限访问或模型标识，或指定服务器路径。") from None
-                        if "weights" in row["components"] and not any(
-                                f["path"].endswith(".safetensors") for f in resource["files"]):
-                            raise ValueError("没有可安全加载的 safetensors 权重，请核实模型格式。")
-                        total = sum(f.get("size", 0) for f in resource["files"])
-                        base = prepare_shared_asset_root(sftp, root, abort, until, create=True)
-                        row.update(probe(base, {"space": True}))
-                        row.update(revision=resource["revision"], source=resource["source"], origin="固定版本",
-                                   totalFiles=len(resource["files"]), bytes=total, status="downloading",
-                                   message="逐文件核验，仅中转缺失文件", completedFiles=0)
-                        progress(rows)
 
-                        def transfer(item, channel, destination, forward, cancel, limit):
-                            row.update(probe(base, {"space": True}))
-                            if row["freeBytes"] < item.get("size", 0):
-                                raise AssetReuseError("资产磁盘空间不足，请释放空间或指定已有模型。")
-                            return stage_dataset_relay(item, channel, destination, forward, cancel, limit)
+                def log(message, level="info"):
+                    _log(send, f"[MODEL] {repo} · {message}", level)
 
-                        def completed(count):
-                            row["completedFiles"] = count
-                            progress(rows)
-
-                        [binding] = stage_resolved_resources(sftp, [resource], project, stage_file=transfer,
-                            emit=send, stop=abort, deadline=until, asset_root=root, cache_scope=scope,
-                            verify_large=verify_large, file_progress=completed)
-                        path = binding["path"]
-                        row.update(serverPath=path, reusedFiles=binding["reusedFiles"], downloadedFiles=binding["downloadedFiles"])
+                def load(path):
                     row.update(status="checking", message="正在使用所选环境进行 CPU 离线加载")
                     progress(rows)
-                    row.update(probe(path, {"components": row["components"], "loaders": row["loaders"]}))
-                    if not row.get("manualPath") and not row.get("priorPath") and origin != "共享资产":
-                        catalog = publish_asset(sftp, root, dict(row, kind="model", hubCache=hub), path, send, abort, until)
-                        row["catalogPath"] = catalog
+                    return probe(path, {"components": row["components"], "loaders": row["loaders"]})
+
+                try:
+                    names = "、".join(row.get("aliases", [])) or repo
+                    log(f"识别依赖 {names}，仓库 {repo if repo_id(repo) else '待确认'}。自动下载策略 " +
+                        ("enabled" if allowed else "disabled") + f"（{policy}）。")
+                    if row["issue"] and not (row.get("canResolve") and row.get("manualPath")):
+                        raise ModelFailure("MODEL_REVIEW_REQUIRED", row["issue"])
+                    pin = row.get("pinned") or row["requested"]
+                    resource = by_id.get(row.get("resourceId"))
+                    checked = set()
+                    failure = ""
+                    for path, origin, version in local_models(row, pin):
+                        if path in checked:
+                            continue
+                        checked.add(path)
+                        log(f"核验候选 {len(checked)} · {origin} · {path}")
+                        if origin == "研究者指定" and re.fullmatch("[0-9a-f]{40}", pin):
+                            if resource and resource.get("files"):
+                                from resource_cache import _exact_bytes
+                                for file in model_files(row, resource["files"]):
+                                    target = posixpath.join(path, file["path"])
+                                    size = sftp.stat(target).st_size
+                                    if size != file.get("size") or not _exact_bytes(sftp, sftp.normalize(target), size, file, abort, until, verify_large):
+                                        raise ModelFailure("MODEL_VERSION_MISMATCH", "指定目录与已固定版本不一致。")
+                            elif posixpath.basename(path) != pin:
+                                raise ModelFailure("MODEL_VERSION_MISMATCH", "指定目录未标明所需提交，请选择对应快照。")
+                            version = pin
+                        try:
+                            receipt = load(path)
+                        except (TimeoutError, InterruptedError):
+                            raise
+                        except (OSError, ValueError) as error:
+                            failure = str(error) if isinstance(error, ValueError) else "无法读取模型目录。"
+                            log(f"候选核验失败。{failure}", "warning")
+                            if isinstance(error, ModelFailure) and error.code == "MODEL_ENVIRONMENT":
+                                raise
+                            if row.get("manualPath"):
+                                raise ModelFailure("MODEL_MANUAL_PATH_INVALID", failure + " 请更换或清除指定路径。") from None
+                            continue
+                        row.update(receipt, serverPath=path, origin=origin, revision=version)
+                        if origin == "共享资产":
+                            row["catalogPath"] = path
+                        break
+                    else:
+                        log(f"已检查 {len(checked)} 个本地候选，均不可用。")
+                        if not allowed:
+                            raise ModelFailure("AUTO_DOWNLOAD_DISABLED", failure + " 本次仅核验本地模型，可点击「下载缺失模型」。")
+                        row.pop("catalogPath", None)
+                        path = prepare_remote(row, resource, log)
+                        origin = "固定版本"
+                        log("文件校验完成，正在离线加载所需组件。")
+                        row.update(load(path))
+                    if origin not in ("研究者指定", "已绑定模型", "共享资产"):
+                        row["catalogPath"] = publish_asset(sftp, root, dict(row, kind="model", hubCache=origin == "Hugging Face 缓存"),
+                                                          path, send, abort, until)
                     row.update(status="ready", message=row["load"])
-                    _log(send, f"模型 {repo} 核验通过，使用 {path}。")
+                    log(f"离线核验通过，资源绑定成功 · {path}")
                 except (TimeoutError, InterruptedError):
                     raise
                 except (ValueError, AssetReuseError, OSError, EOFError) as error:
-                    reason = str(error) if isinstance(error, (ValueError, AssetReuseError)) else "无法读取模型文件，请核对路径和权限。"
-                    row.update(status="blocked", message=reason[:350])
-                    _log(send, f"模型 {repo} 尚未就绪。{reason}", "warning")
+                    reason = str(error) if isinstance(error, (ValueError, AssetReuseError)) else "无法读取或写入模型文件，请核对路径和权限。"
+                    code = getattr(error, "code", "MODEL_VERIFICATION_FAILED" if isinstance(error, ValueError) else "MODEL_STORAGE_ERROR")
+                    row.update(status="blocked", reasonCode=code, message=reason[:350])
+                    log(f"[REASON] {code} · {reason}", "warning")
                 progress(rows)
             return rows
 
@@ -1477,6 +1561,8 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
             model_paths = dict(verified or {})
             files = bind_models(design["files"], model_paths) if verified is not None else design["files"]
             if verified is not None:
+                for step in steps:
+                    step["arguments"] = bind_arguments(step["arguments"], model_paths)
                 run_environment.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
             if check_datasets or model_targets:
                 send({"kind": "phase", "phase": ASSET_PREPARATION_PHASE, "guidedStage": "deploy"})
@@ -1495,7 +1581,7 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
                     files, model_paths = reuse_model_files(files, model_candidates, send)
             if model_paths:
                 run_environment["RESEARCH_MODEL_PATHS"] = json.dumps(model_paths, ensure_ascii=False, sort_keys=True)
-                if len(model_paths) == 1:
+                if len(set(model_paths.values())) == 1:
                     run_environment["RESEARCH_MODEL_DIR"] = next(iter(model_paths.values()))
             if not _checkpoint(abort, until):
                 return STOPPED

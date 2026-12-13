@@ -179,6 +179,10 @@ def _huggingface(ref, fetch):
     listing = json.loads(fetch(f"{api}/tree/{pin}?recursive=true&expand=false&limit=1000", max_bytes=6 * 1024 * 1024))
     if not isinstance(listing, list) or not siblings or siblings - {row.get("path") for row in listing}:
         raise ValueError("incomplete tree")
+    return _hf_files(namespace, repo, pin, listing)
+
+
+def _hf_files(namespace, repo, pin, listing):
     base = f"https://huggingface.co/{namespace}{repo}"
     files = {}
     for row in listing:
@@ -506,4 +510,5 @@ def _manual_role(row, kind, evidence):
 def _unresolved(requirement):
     return {**({"alias": requirement.get("alias") or requirement["id"], "required": True} if requirement["role"] == "model" else {}),
             "requirementId": requirement["id"], "kind": requirement["role"], "label": requirement["label"],
-            "evidence": requirement["detail"], "routeId": requirement["routeId"]}
+            "evidence": requirement["detail"], "routeId": requirement["routeId"],
+            **({"stage": requirement["stage"]} if requirement.get("stage") else {})}

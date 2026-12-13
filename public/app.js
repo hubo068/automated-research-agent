@@ -2504,7 +2504,10 @@ function modelAssetList(task) {
     const [state, caption] = ({ ready: ['ready', '已就绪'], blocked: ['attention', '待处理'],
       downloading: ['active', '准备中'], checking: ['active', '核验中'] })[row.status] || ['pending', '待核验'];
     const parts = guidedList(row.components).map(key => components[key] || key);
-    const facts = [row.origin, row.revision || row.requested, Number.isFinite(row.bytes) ? fileSizeLabel(row.bytes) : '',
+    const facts = [guidedList(row.aliases).join('、'), row.origin, row.revision || row.requested,
+      typeof row.autoDownload === 'boolean' ? (row.autoDownload ? '允许下载' : '仅本地核验') : '',
+      Number.isFinite(row.bytes) ? fileSizeLabel(row.bytes) : '',
+      Number.isFinite(row.requiredBytes) ? '需补齐 ' + fileSizeLabel(row.requiredBytes) : '',
       Number.isFinite(row.freeBytes) ? '准备时可用 ' + fileSizeLabel(row.freeBytes) : '',
       Number.isInteger(row.reusedFiles) ? `复用 ${row.reusedFiles} 个文件，下载 ${row.downloadedFiles} 个` : ''].filter(Boolean);
     const path = row.catalogPath || row.serverPath || row.manualPath;
@@ -2515,8 +2518,9 @@ function modelAssetList(task) {
       ${path ? `<code>${esc(path)}</code>` : ''}
       <small>${esc(guidedList(row.evidence).join(' · '))}</small>
       ${row.status === 'downloading' ? `<progress aria-label="已处理模型文件" value="${Number(row.completedFiles)}" max="${Number(row.totalFiles)}"></progress> ${Number(row.completedFiles)} / ${Number(row.totalFiles)} 个文件` : ''}
-      <p class="experiment-stage-note" data-state="${state}">${esc(row.message || '')}</p>
-      ${canPrepare && !row.issue ? `<button type="button" class="button secondary" data-action="model-path" data-id="${esc(row.key)}"${disabled}>指定服务器路径</button>` : ''}
+      ${row.status === 'downloading' && row.fileBytes > 0 ? '<progress aria-label="当前模型文件传输进度" max="' + Number(row.fileBytes) + '" value="' + Number(row.transferredBytes) + '"></progress>' : ''}
+      <p class="experiment-stage-note" data-state="${state}">${esc(row.message || '')} ${row.reasonCode ? '<code>' + esc(row.reasonCode) + '</code>' : ''}</p>
+      ${canPrepare && (!row.issue || row.canResolve) ? `<button type="button" class="button secondary" data-action="model-path" data-id="${esc(row.key)}"${disabled}>${row.canResolve ? '指定仓库或路径' : '指定服务器路径'}</button>` : ''}
     </li>`;
   }).join('');
   const empty = guided.dataPreparation?.modelTotal === 0
@@ -2532,7 +2536,9 @@ function openModelPath(task, key) {
   const form = $('model-path-form');
   form.dataset.task = task.id;
   form.dataset.key = key;
-  form.elements.path.value = row.manualPath || row.catalogPath || row.serverPath || '';
+  form.elements.path.value = row.manualPath || (row.canResolve ? '' : row.catalogPath || row.serverPath || '');
+  $('model-repo-field').hidden = !row.canResolve;
+  form.elements.repoId.value = row.repositoryAlias && !row.manualPath ? row.repoId : '';
   $('model-path-name').textContent = row.repoId;
   $('model-path-error').textContent = '';
   $('model-path-dialog').showModal();
@@ -2543,7 +2549,7 @@ $('model-path-form').addEventListener('submit', async event => {
   const form = event.currentTarget;
   if (form.dataset.task !== view.detail?.id) return;
   try {
-    if (await interveneExperiment(view.detail, 'models', { action: 'bind', key: form.dataset.key, path: form.elements.path.value.trim() })) {
+    if (await interveneExperiment(view.detail, 'models', { action: 'bind', key: form.dataset.key, path: form.elements.path.value.trim(), repoId: form.elements.repoId.value.trim() })) {
       $('model-path-dialog').close();
     }
   } catch (error) {
@@ -4434,6 +4440,8 @@ function openSettings() {
     if (view.settings[key] !== undefined && view.settings[key] !== null) form.elements[key].value = view.settings[key];
   }
   form.elements.apiKey.placeholder = view.settings.hasApiKey ? '已配置，留空保留' : '可选';
+  form.elements.modelAutoDownload.checked = view.settings.modelAutoDownload !== false;
+  form.elements.modelMirror.value = view.settings.modelMirror || '';
   form.elements.remotePassword.placeholder = view.settings.hasRemotePassword ? '已配置，留空保留' : '填写口令或使用 SSH 密钥';
   const secretHint = $('secret-persistence-hint');
   if (secretHint) {
@@ -5186,6 +5194,7 @@ handleForm('settings-form', 'settings-form-error', async (form, data) => {
   data.remotePort = Number(data.remotePort) || 22;
   data.maxParallel = Number(data.maxParallel);
   data.dataPreparationBudgetHours = Number(data.dataPreparationBudgetHours);
+  data.modelAutoDownload = form.elements.modelAutoDownload.checked;
   if (supportsGpuScheduling()) data.allowedGpuUuids = sameGpuTarget(form) ? checkedGpuUuids(form) : [];
   if (supportsMultiAiServices()) {
     for (const key of ['aiBaseUrl', 'aiModel', 'apiKey', 'clearApiKey']) delete data[key];

@@ -242,7 +242,7 @@ class _PinnedDatasetConnection(http.client.HTTPSConnection):
             raise
 
 
-def _request_relay(url, stop, deadline, *, github_headers=None):
+def _request_relay(url, stop, deadline, *, github_headers=None, range_start=0):
     if github_headers is not None and (url.scheme != "https" or url.netloc != "api.github.com"):
         raise DatasetTransferError("GitHub API 请求地址无效。")
     host = url.hostname.removesuffix(".")
@@ -252,6 +252,10 @@ def _request_relay(url, stop, deadline, *, github_headers=None):
     endpoint = (url.path or "/") + ("?" + url.query if url.query else "")
     headers = {"Host": url.netloc, "User-Agent": "ResearchWorkstation/1.0",
                "Accept-Encoding": "identity", "Connection": "close"}
+    if range_start:
+        if type(range_start) is not int or range_start < 0 or github_headers is not None:
+            raise DatasetTransferError("下载续传位置无效。")
+        headers["Range"] = f"bytes={range_start}-"
     if github_headers is not None:
         # Only the dedicated API client may supply these. Never attach them to
         # generic downloads, redirect hops or proxy CONNECT requests.
@@ -288,20 +292,20 @@ def _retry_after_seconds(value):
 
 
 @contextmanager
-def _open_relay(source, stop, deadline, *, allow_query=False):
+def _open_relay(source, stop, deadline, *, allow_query=False, range_start=0):
     try:
         url = validate_public_dataset_url(source, allow_query=allow_query)
     except ValueError as error:
         raise DatasetTransferError(str(error)) from None
     for hop in range(_MAX_REDIRECTS + 1):
         try:
-            connection, response = _request_relay(url, stop, deadline)
+            connection, response = _request_relay(url, stop, deadline, **({"range_start": range_start} if range_start else {}))
         except DatasetTransferError as error:
             raise DatasetTransferError(f"访问 {url.hostname} 时失败。{error}", retryable=error.retryable,
                                        retry_after_seconds=error.retry_after_seconds) from None
         try:
             status = response.status
-            if status == 200:
+            if status == 200 or range_start and status == 206:
                 yield response
                 return
             if status not in _REDIRECT_CODES:

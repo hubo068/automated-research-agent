@@ -383,7 +383,7 @@ def _download_file(sftp, key_path, item, stage_file, emit, stop, deadline):
 
 
 def _resolve_file(sftp, files_root, legacy, hub, assets, resource, item, stage_file, emit, stop, deadline, scope,
-                  verify_large, asset_candidates):
+                  verify_large, asset_candidates, *, inspect_only=False):
     primary = posixpath.join(files_root, _file_key(item))
     with _DOWNLOAD_LOCKS_GUARD:
         lock = _DOWNLOAD_LOCKS.setdefault((scope, primary), threading.Lock())
@@ -413,6 +413,8 @@ def _resolve_file(sftp, files_root, legacy, hub, assets, resource, item, stage_f
             return path, True
         if free is None:
             raise AssetReuseError('资源缓存位置被无效文件占用。')
+        if inspect_only:
+            return None, False
         return free, _download_file(sftp, free, item, stage_file, emit, stop, deadline)
     finally:
         lock.release()
@@ -533,7 +535,8 @@ def _publish_view(sftp, cache, resource, targets, items, stop, deadline):
 
 
 def stage_resolved_resources(sftp, resources, project_dir, *, stage_file, emit, stop, deadline, asset_root=None,
-                             model_cache_roots=(), cache_scope=None, verify_large=None, file_progress=None):
+                             model_cache_roots=(), cache_scope=None, verify_large=None, file_progress=None,
+                             preflight=None):
     """Stage resolved resources, reusing validated remote files before requesting downloads."""
     manifests = [(resource, _validated_files(resource)) for resource in resources]
     if not manifests:
@@ -547,7 +550,22 @@ def stage_resolved_resources(sftp, resources, project_dir, *, stage_file, emit, 
     for resource, files in manifests:
         targets = {}
         reused_paths = set()
+        if preflight:
+            # Verify cache hits before budgeting space. A second task may finish a
+            # miss during this pass, so resolve misses again under the file lock.
+            for item in files:
+                path, _ = _resolve_file(sftp, files_root, legacy, hub, assets, resource, item, stage_file,
+                                        emit, stop, deadline, cache_scope, verify_large, asset_candidates,
+                                        inspect_only=True)
+                if path:
+                    targets[item['path']] = path
+                    reused_paths.add(item['path'])
+            preflight(files_root, [item for item in files if item['path'] not in targets])
+            if file_progress:
+                file_progress(len(targets))
         for item in files:
+            if item['path'] in targets:
+                continue
             try:
                 path, reused = _resolve_file(sftp, files_root, legacy, hub, assets, resource, item, stage_file,
                                              emit, stop, deadline, cache_scope, verify_large, asset_candidates)

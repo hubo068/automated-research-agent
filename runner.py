@@ -156,6 +156,7 @@ def _run_local(settings, command, emit, stop, deadline, *, reviewed_argv=None):
         key: value for key, value in os.environ.items()
         if key.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH", "LANG", "LC_ALL"}
     }
+    environment.pop("RESEARCH_HF_TOKEN", None)
     environment["PYTHONIOENCODING"] = "utf-8"
     environment["PYTHONUNBUFFERED"] = "1"
     environment.update(_run_environment(settings))

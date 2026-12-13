@@ -66,7 +66,7 @@ def check_package(package, version, display, *, is_integration):
             archive.extractall(folder)
             root = Path(folder) / prefix
             subprocess.run([str(root / "runtime" / "python.exe"), "-B", "-X", "utf8", "-c",
-                            "import sys; sys.path.insert(0, sys.argv[1]); import server, paramiko, pypdf, docx, PIL; "
+                            "import sys; sys.path.insert(0, sys.argv[1]); import server, paramiko, pypdf, docx, PIL, huggingface_hub; "
                             "print(server.APP_VERSION); sys.exit(server.APP_VERSION != sys.argv[2])",
                             str(root), display], cwd=root, check=True, timeout=120)
         return {name: digest for name, digest in files.items()

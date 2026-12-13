@@ -188,7 +188,7 @@ def _clean_build_scripts(site):
 
 def _smoke(runtime, scratch):
     smoke_source = (
-        "import json, sys, sysconfig, paramiko, matplotlib, docx, PIL, pypdf;"
+        "import json, sys, sysconfig, paramiko, matplotlib, docx, PIL, pypdf, huggingface_hub;"
         "import matplotlib.backends.backend_agg;"
         "print(json.dumps({'version':sys.version.split()[0],'platform':sysconfig.get_platform()}))"
     )

@@ -42,7 +42,8 @@ from guided_research import (DECISION_CHAT_HISTORY_LIMIT, DECISION_CHAT_MESSAGE_
                              decision_media_search_roots, discover_related_papers, discuss_research_task,
                              experiment_assessment, experiment_decision_context, experiment_result, generate_experiment,
                              plan_experiment_resources, prepare_papers, propose_directions, research_conversation_context)
-from model_assets import model_requirements
+from model_assets import model_requirements, repo_id
+from model_transfer import mirror_url
 from guided_runner import (prepare_guided_models, ASSET_PREPARATION_PHASE, DATASET_PREPARATION_PHASE, DatasetPreparationError,
                            ExecutionPlanError, GuidedRunError, prepare_guided_datasets, prepare_guided_resources,
                            prepare_route_media,
@@ -73,6 +74,7 @@ DEFAULTS = {
     "aiBaseUrl": "", "aiModel": "", "remoteHost": "", "remotePort": 22,
     "remoteUser": "", "codeDir": "", "assetRoot": "", "remotePython": "", "maxParallel": 2, "allowedGpuUuids": [],
     "dataPreparationBudgetHours": DEFAULT_DATA_PREPARATION_HOURS,
+    "modelAutoDownload": True, "modelMirror": "",
 }
 SECRETS = ("apiKey", "remotePassword", "githubToken")
 AI_FIELDS = ("aiBaseUrl", "aiModel")
@@ -1177,6 +1179,16 @@ class Workspace:
                 result["assetRoot"] = _asset_root(path)
                 if path and not result["assetRoot"]:
                     raise InputError("资产目录须是实验服务器上不含路径跳转的 Linux 绝对目录。")
+            if "modelAutoDownload" in body:
+                if type(body["modelAutoDownload"]) is not bool:
+                    raise InputError("自动下载策略无效。")
+                result["modelAutoDownload"] = body["modelAutoDownload"]
+            if "modelMirror" in body:
+                try:
+                    result["modelMirror"] = mirror_url(string_field(body, "modelMirror", 300))
+                except ValueError as exc:
+                    raise InputError(str(exc)) from None
+                self._reject_secrets(result["modelMirror"], result)
             if "remotePython" in body:
                 path = string_field(body, "remotePython", 2400)
                 if path and (not path.startswith("/") or any(ord(char) < 32 or ord(char) == 127 for char in path)):
@@ -1886,6 +1898,8 @@ class Workspace:
                                        and (needs_design or not _workflow_execution_approved(guided, settings)))
             if preparing_datasets:
                 settings["dataPreparationBudgetHours"] = self.settings["dataPreparationBudgetHours"]
+            if guided:
+                settings.update(modelAutoDownload=self.settings["modelAutoDownload"], modelMirror=self.settings["modelMirror"])
             if task["mode"] == "ssh" and not literature:
                 if guided and not self._guided_target_matches(guided, settings):
                     self._mark_gpu_wait(task, "等待恢复实验服务器的 SSH 设置")
@@ -2844,20 +2858,32 @@ class Workspace:
             action = body.get("action")
             if action not in ("lookup", "download", "verify", "bind"):
                 raise InputError("请选择查找、下载、指定路径或重新核验。")
+            settings["modelPolicy"] = action
             if action == "bind":
                 key = string_field(body, "key", 20, required=True)
-                if not any(row["key"] == key for row in guided.get("modelAssets", [])):
+                row = next((m for m in guided.get("modelAssets", []) if m["key"] == key), None)
+                if row is None:
                     raise InputError("模型清单已变化，请刷新任务。")
                 path = string_field(body, "path", 500)
+                repo = string_field(body, "repoId", 193)
+                if repo:
+                    if not row.get("canResolve") or not repo_id(repo) or path:
+                        raise InputError("请仅指定一个标准模型仓库 ID 或服务器路径。")
+                    self._reject_secrets(repo, settings)
+                    guided.setdefault("modelRepositories", {})[row.get("repositoryAlias") or row["repoId"]] = repo
+                elif row.get("repositoryAlias") and not path:
+                    guided.get("modelRepositories", {}).pop(row["repositoryAlias"], None)
                 if path and (_asset_root(path) != path or not path.startswith("/") or path == "/"):
                     raise InputError("请填写规范的服务器绝对路径。")
                 self._reject_secrets(path, settings)
                 overrides = guided.setdefault("modelOverrides", {})
+                for alias in row.get("aliases", []):
+                    overrides.pop(hashlib.sha256(alias.encode()).hexdigest()[:20], None)
                 if path:
                     overrides[key] = path
                 else:
                     overrides.pop(key, None)
-            settings["modelPolicy"] = "lookup" if action == "bind" else action
+                settings["modelPolicy"] = "auto" if repo else "lookup"
             self._queue_workflow_step(task, "data", settings, recheck=True, note="研究者请求重新核验数据与模型，保留已生成的代码。")
             return {"status": task["status"], "stage": guided["stage"]}
 
@@ -2866,7 +2892,7 @@ class Workspace:
         previous = {r["key"]: r for r in guided.get("modelAssets", [])}
         for row in rows:
             old = previous.get(row["key"], {})
-            if (policy != "lookup" and old.get("status") == "ready" and not old.get("manualPath")
+            if (policy != "lookup" and old.get("status") == "ready" and not old.get("manualPath") and not row.get("manualPath")
                     and old.get("serverPath") and old.get("assetRoot") == settings.get("assetRoot")
                     and (not row["requested"] or row["requested"] in (old.get("revision"), old.get("requested")))):
                 if old.get("revision"):
@@ -2892,7 +2918,14 @@ class Workspace:
             progress(checked)
             rows = checked
         guided["modelAssets"] = rows
-        settings["preparedModels"] = {m["repoId"]: m["serverPath"] for m in rows if m["status"] == "ready"}
+        settings["preparedModels"] = {name: m["serverPath"] for m in rows if m["status"] == "ready"
+                                      for name in (m["repoId"], *m.get("aliases", []))}
+        for m in rows:
+            if m["status"] != "ready":
+                continue
+            for binding in settings.get("preparedResources") or []:
+                if binding["id"] in m.get("resourceIds", []):
+                    binding.update(path=m["serverPath"], revision=m.get("revision", ""))
         return rows
 
     def update_candidate_implementation(self, task_id, body):
@@ -4074,11 +4107,12 @@ class Workspace:
                                                     "id": bound["name"], "label": requirement["label"], "datasetInput": True})
                     model_resources += [row for row in normal_resources if row.get("repoKind") == "model" or row["kind"] == "model"]
                     normal_resources = [row for row in normal_resources if row not in model_resources]
-                    # A concrete alias with missing provenance can only be satisfied by an explicit path.
+                    # Keep the contract alias while resolving its repository from evidence.
                     for row in missing:
                         if row.get("kind") == "model" and row.get("alias") and row.get("required"):
                             model_resources.append({"kind": "model", "id": row["alias"], "label": row["label"],
                                 "repoId": row["alias"], "revision": "", "modelRole": row.get("modelRole", "candidate"),
+                                "evidence": row.get("evidence", ""), "stage": row.get("stage", ""),
                                 "requirementId": row.get("requirementId", ""), "aliasFromContract": True, "entry": ""})
                     missing = [row for row in missing if not (row.get("kind") == "model" and row.get("alias") and row.get("required"))]
                 execution_resources = [row for row in normal_resources
@@ -4121,8 +4155,10 @@ class Workspace:
                                             "required": True, "modelKey": model["key"]})
                             continue
                         for resource in model_resources:
-                            if resource.get("datasetInput") or resource["id"] != model.get("resourceId"):
+                            if resource.get("datasetInput") or resource["id"] not in model.get("resourceIds", [model.get("resourceId")]):
                                 continue
+                            resource = dict(resource, repoId=model["repoId"], revision=model.get("revision", ""),
+                                            source=model.get("source") or resource.get("source") or model["serverPath"])
                             all_resources.append(resource)
                             bindings.append({"id": resource["id"], "kind": resource["kind"], "path": model["serverPath"],
                                              "shape": "directory", "revision": model.get("revision", ""), "files": [],
@@ -4211,9 +4247,7 @@ class Workspace:
                         current["guided"].setdefault("dataPreparation", {}).update(status="running")
                         current["phase"] = "复核代码中的模型依赖"
                         self._save()
-                    approved = _workflow_execution_approved(guided, settings)
-                    models = self._check_models(task_id, guided, resources, settings, stop, deadline,
-                                                policy="verify" if approved else "auto")
+                    models = self._check_models(task_id, guided, resources, settings, stop, deadline, policy="auto")
                     failed = [m for m in models if m["status"] != "ready"]
                     if failed:
                         with self.lock:
@@ -4398,6 +4432,11 @@ class Workspace:
                 data_failed = data_phase and data_seconds is None and not stopped
                 if data_phase:
                     progress = guided.setdefault("dataPreparation", {})
+                    for model in guided.get("modelAssets", []):
+                        if model.get("status") in ("checking", "downloading") and (stopped or data_failed):
+                            code = "MODEL_CANCELLED" if stopped else "MODEL_TIMEOUT" if data_timed_out else "MODEL_INTERRUPTED"
+                            model.update(status="blocked", reasonCode=code, message="准备已中断。下次将复用已核验文件和可用断点。")
+                            self._record(task, f"[MODEL] {model['repoId']} · [REASON] {code}", "warning", "runner", settings)
                     progress.update(status="stopped" if stopped else "failed" if data_failed else "ready",
                                     budgetHours=preparation_hours, finishedAt=timestamp(),
                                     message="已停止准备实验数据。" if stopped else reason,

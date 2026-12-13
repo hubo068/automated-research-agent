@@ -6,13 +6,20 @@ import hashlib
 import re
 
 from model_reuse import _replace_locators, _bindings, _REPO_ID
-from resource_discovery import _huggingface, _pick, COMMIT, FILE_LIMIT
-from dataset_transfer import read_public_resource
+from resource_discovery import _huggingface, _hf_files, COMMIT, FILE_LIMIT, MODEL_SUFFIXES
+from dataset_transfer import read_public_resource, DatasetTransferError
+import model_hub
+from model_hub import ModelFailure
 
 _COMPONENTS = {"weights", "config", "tokenizer", "processor"}
 _ROLES = {"candidate": "新方法", "baseline": "文献基线", "evaluation": "评测"}
 _REV = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,96}\Z")
-_CONFIG = re.compile(r"""(?im)(?:^|(?<=[{,]))\s*["']?(model_id|model_name_or_path|pretrained_model_name_or_path|tokenizer_name|checkpoint_path|model_path|backbone_id)["']?\s*:\s*["']?([A-Za-z0-9_./-]+)""")
+_FIELDS = {"model_id", "model_name_or_path", "pretrained_model_name_or_path", "tokenizer_name",
+           "checkpoint_path", "model_path", "backbone_id", "processor_name", "model_name", "model_repo_id"}
+_CONFIG = re.compile(r"""(?im)(?:^|(?<=[{,]))\s*["']?(""" + "|".join(sorted(_FIELDS)) +
+                     r""")["']?\s*:\s*["']?([A-Za-z0-9_./-]+)(?=["'\s,}\]]|$)""")
+_KNOWN = {"qwen3_vl_8b_instruct": "Qwen/Qwen3-VL-8B-Instruct"}
+_QUALIFIED = re.compile(r"(?<![a-zA-Z0-9_./-])([a-zA-Z0-9_][\w.-]*/[a-zA-Z0-9_][\w.-]*[a-zA-Z0-9_])(?![\w/-])", re.ASCII)
 _LOAD = {"from_pretrained", "snapshot_download", "hf_hub_download", "torch.load", "torch.hub.load",
          "SentenceTransformer", "load_file", "load_state_dict_from_url"}
 
@@ -20,6 +27,34 @@ _LOAD = {"from_pretrained", "snapshot_download", "hf_hub_download", "torch.load"
 def repo_id(value):
     return (isinstance(value, str) and len(value) <= 193 and _REPO_ID.fullmatch(value)
             and ".." not in value and "--" not in value)
+
+
+def _alias(name):
+    return re.sub(r"[._-]+", "_", name.casefold())
+
+
+def _field_parts(field):
+    return {"tokenizer_name": ["tokenizer"], "processor_name": ["processor"]}.get(field, ["weights", "config"])
+
+
+def _arguments(tokens):
+    for i, token in enumerate(tokens):
+        option, sep, value = token.partition("=")
+        field = option[2:].replace("-", "_")
+        if not option.startswith("--") or field not in _FIELDS | {"model", "backbone"}:
+            continue
+        if not sep and i + 1 < len(tokens):
+            value = tokens[i + 1]
+        if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_./-]*", value):
+            yield i if sep else i + 1, option + "=" if sep else "", value, field
+
+
+def bind_arguments(tokens, paths):
+    result = list(tokens)
+    for index, prefix, value, _ in _arguments(tokens):
+        if value in paths:
+            result[index] = prefix + paths[value]
+    return result
 
 
 def declared_models(rows, evidence):
@@ -59,7 +94,7 @@ def _calls(file):
     except (ValueError, SyntaxError, RecursionError):
         return
     counts = _bindings(tree)
-    aliases, values = {}, {}
+    aliases, values, assignments = {}, {}, {}
     for stmt in ast.walk(tree):
         if isinstance(stmt, (ast.ImportFrom, ast.Import)):
             for alias in stmt.names:
@@ -68,12 +103,30 @@ def _calls(file):
         elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
             targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
             for name in targets:
-                if isinstance(name, ast.Name) and counts[name.id] == 1 and isinstance(stmt.value, ast.Constant):
-                    values[name.id] = stmt.value.value
+                if isinstance(name, ast.Name) and counts[name.id] == 1:
+                    assignments[name.id] = stmt.value
+                    if isinstance(stmt.value, ast.Constant):
+                        values[name.id] = stmt.value.value
 
     def literal(node):
         if isinstance(node, ast.Name):
-            return values.get(node.id)
+            node = assignments.get(node.id)
+        if isinstance(node, ast.Subscript) or (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get" and node.args):
+            owner, key = (node.value, node.slice) if isinstance(node, ast.Subscript) else (node.func.value, node.args[0])
+            if isinstance(owner, ast.Name):
+                owner = assignments.get(owner.id)
+            key = values.get(key.id) if isinstance(key, ast.Name) else getattr(key, "value", None)
+            if isinstance(key, str) and isinstance(owner, ast.Dict):
+                for k, v in zip(owner.keys, owner.values):
+                    if isinstance(k, ast.Constant) and k.value == key and isinstance(v, ast.Constant):
+                        return v.value
+            if (isinstance(key, str) and isinstance(owner, ast.Call) and ast.unparse(owner.func) == "json.loads"
+                    and any(isinstance(x, ast.Constant) and x.value == "RESEARCH_MODEL_PATHS" for x in ast.walk(owner))):
+                return key
+        if (isinstance(node, ast.Call) and ast.unparse(node.func) in {"os.getenv", "os.environ.get"}
+                and len(node.args) == 2 and isinstance(node.args[1], ast.Constant)):
+            return node.args[1].value
         return node.value if isinstance(node, ast.Constant) else None
 
     for call in ast.walk(tree):
@@ -82,6 +135,16 @@ def _calls(file):
         name = ast.unparse(call.func).split(".")
         name[0] = aliases.get(name[0], name[0])
         method = ".".join(name)
+        if name[-1] == "add_argument":
+            default = next((kw.value for kw in call.keywords if kw.arg == "default"), None)
+            value = literal(default)
+            if isinstance(value, str) and (repo_id(value) or _alias(value) in _KNOWN):
+                for option in map(literal, call.args):
+                    parsed = next(_arguments([option, value]), None) if isinstance(option, str) else None
+                    if parsed:
+                        yield value, "", _field_parts(parsed[-1]), "", default, method
+                        break
+            continue
         loader = method if method in _LOAD else name[-1]
         if loader not in _LOAD:
             continue
@@ -134,18 +197,28 @@ def model_requirements(guided, resources=()):
     skip = baseline.get("status") == "skipped" or (not baseline and (guided.get("baselineSelection") or {}).get("mode") == "skip")
     direction = next((d for d in guided.get("directions", []) if d["id"] == guided.get("selectedDirectionId")), {})
 
+    inputs = []
+
     def add(repo, rev, parts, role, evidence, issue="", loader="", resource=None):
         if not repo or role == "baseline" and skip:
             return
+        inputs.append((repo, rev, parts, role, evidence, issue, loader, resource))
+
+    def merge(repo, rev, parts, role, evidence, issue, loader, resource, alias):
         row = result.setdefault(repo, {"key": hashlib.sha256(repo.encode()).hexdigest()[:20],
                                        "repoId": repo, "requested": "", "components": [], "roles": [],
-                                       "evidence": [], "loaders": [], "issue": ""})
+                                       "evidence": [], "loaders": [], "issue": "", "aliases": [], "resourceIds": []})
+        if alias and alias != repo and alias not in row["aliases"]:
+            row["aliases"].append(alias)
         if rev and rev != "main":
             if row["requested"] and row["requested"] != rev:
                 issue = "同一模型需要不同版本，请在代码中明确区分本地路径。"
             row["requested"] = rev
         if resource:
-            row["resourceId"] = resource["id"]
+            if resource.get("files") or "resourceId" not in row:
+                row["resourceId"] = resource["id"]
+            if resource["id"] not in row["resourceIds"]:
+                row["resourceIds"].append(resource["id"])
         for key, extra in (("roles", [_ROLES[role]]), ("components", parts), ("evidence", [evidence]), ("loaders", [loader])):
             row[key] = list(dict.fromkeys(row[key] + [v for v in extra if v]))[:16]
         row["issue"] = issue or row["issue"]
@@ -183,10 +256,58 @@ def model_requirements(guided, resources=()):
         if file["path"].endswith((".yaml", ".yml", ".json")):
             for match in _CONFIG.finditer(file["content"]):
                 repo = match[2]
-                if repo_id(repo):
-                    add(repo, "", _components("Tokenizer" if match[1].lower() == "tokenizer_name" else ""), role, file["path"])
+                if repo_id(repo) or re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", repo) and repo.lower() not in {"null", "none", "false", "true"}:
+                    add(repo, "", _field_parts(match[1].lower()), role, file["path"])
+    for stage, tokens in ((guided.get("executionPlan") or {}).get("arguments") or {}).items():
+        for _, _, repo, field in _arguments(tokens):
+            add(repo, "", _field_parts(field), "candidate", f"运行参数 · {stage} · {field}")
+
+    # Only match an unqualified name to an exact, unique piece of evidence.
+    # Never let the first result of a fuzzy Hub search choose executable inputs.
+    known = {v[0] for v in inputs if repo_id(v[0])}
+    context = "\n".join(str(s or "") for s in (guided.get("notes"), direction.get("experiment")))
+    aliases = {}
+    for raw, _, _, _, _, _, _, resource in inputs:
+        if not resource:
+            continue
+        key = resource["id"]
+        if repo_id(raw):
+            aliases.setdefault(key, set()).add(raw)
+        elif raw == key:
+            detail = " ".join(str(resource.get(k, "")) for k in ("label", "evidence"))
+            context += "\n" + detail
+            explicit = set(re.findall(r"(?:https://huggingface\.co/|(?:模型|仓库|model_id|repo_id)\s*[:：=]\s*)([\w.-]+/[\w.-]+)", detail, re.ASCII))
+            if repo_id(detail.strip()):
+                explicit.add(detail.strip())
+            names = {_KNOWN[_alias(n)] for n in re.findall(r"[a-zA-Z0-9_.-]+", detail) if _alias(n) in _KNOWN}
+            aliases.setdefault(key, set()).update(x for x in explicit | names if repo_id(x))
+    known.update(x for x in _QUALIFIED.findall(context.replace("https://huggingface.co/", " ")) if repo_id(x))
+    for raw, rev, parts, role, evidence, issue, loader, resource in inputs:
+        repo = raw
+        alias = resource["id"] if resource else raw
+        if not issue and re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", raw, re.ASCII):
+            manual_repo = guided.get("modelRepositories", {}).get(raw)
+            matches = aliases.get(raw) or {x for x in known if _alias(x.split("/")[-1]) == _alias(raw)}
+            if repo_id(manual_repo):
+                repo = manual_repo
+            elif len(matches) == 1:
+                repo = next(iter(matches))
+            elif len(matches) > 1:
+                issue = "同一别名对应多个模型仓库，请确认仓库 ID。"
+            else:
+                repo = _KNOWN.get(_alias(raw), raw)
+        if repo == _KNOWN["qwen3_vl_8b_instruct"] and "weights" in parts:
+            parts = [*parts, "tokenizer", "processor"]
+        merge(repo, rev, parts, role, evidence, issue, loader, resource, alias)
     for row in result.values():
-        manual = guided.get("modelOverrides", {}).get(row["key"])
+        row["canResolve"] = bool((not row["issue"] or row["issue"].startswith("同一别名"))
+                                 and re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", row["repoId"], re.ASCII)
+                                 and "checkpoint" not in row["components"])
+        configured = [a for a in row["aliases"] if guided.get("modelRepositories", {}).get(a) == row["repoId"]]
+        if len(configured) == 1 and not row.get("issue"):
+            row.update(repositoryAlias=configured[0], canResolve=True)
+        keys = [row["key"], *(hashlib.sha256(a.encode()).hexdigest()[:20] for a in row["aliases"])]
+        manual = next((guided["modelOverrides"][k] for k in keys if k in guided.get("modelOverrides", {})), None)
         if manual:
             row["manualPath"] = manual
         if not manual:
@@ -200,10 +321,9 @@ def model_requirements(guided, resources=()):
             confirmed.extend(d.get("source") for d in guided.get("datasets", []))
             if row["repoId"] in confirmed:
                 row["manualPath"] = row["repoId"]
-        if not row.get("requested"):
-            previous = next((m for m in guided.get("modelAssets", []) if m["key"] == row["key"]), {})
-            if COMMIT.fullmatch(previous.get("revision", "")):
-                row["pinned"] = previous["revision"]
+        previous = next((m for m in guided.get("modelAssets", []) if m["key"] == row["key"]), {})
+        if row["requested"] == previous.get("requested", "") and COMMIT.fullmatch(previous.get("revision", "")):
+            row["pinned"] = previous["revision"]
     return list(result.values())
 
 
@@ -218,23 +338,64 @@ def bind_models(files, paths):
     return deployed
 
 
+def model_files(row, files):
+    selected = []
+    for f in files:
+        name = f["path"]
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) or "." + name.split(".")[-1] not in MODEL_SUFFIXES:
+            continue
+        if name.endswith((".bin", ".pt", ".pth", ".ckpt", ".gguf", ".bin.index.json")):
+            continue
+        if name.endswith((".safetensors", ".safetensors.index.json")) and "weights" not in row["components"]:
+            continue
+        if not (f.get("sha256") or f.get("gitSha")) or type(f.get("size")) is not int:
+            raise ModelFailure("HF_MANIFEST_INVALID")
+        selected.append(f)
+    names = {f["path"] for f in selected}
+    if "weights" in row["components"]:
+        if not any(n.endswith(".safetensors") for n in names):
+            raise ModelFailure("MODEL_FORMAT_UNSUPPORTED", "未找到可安全自动核验的 safetensors 权重，请人工核实模型格式。")
+        shards = [m for n in names if (m := re.fullmatch(r"model-(\d+)-of-(\d+)\.safetensors", n))]
+        if shards and ("model.safetensors.index.json" not in names or any(int(s[2]) != len(shards) for s in shards)
+                       or {int(s[1]) for s in shards} != set(range(1, len(shards) + 1))):
+            raise ModelFailure("MODEL_SHARD_MISSING", "官方文件清单中的权重分片或索引不完整。")
+    if "config" in row["components"] and "config.json" not in names:
+        raise ModelFailure("HF_MANIFEST_INVALID")
+    if "tokenizer" in row["components"] and not names.intersection({
+            "tokenizer.json", "vocab.txt", "vocab.json", "spiece.model", "tokenizer.model",
+            "sentencepiece.bpe.model", "tekken.json", "qwen.tiktoken"}):
+        raise ModelFailure("MODEL_TOKENIZER_MISSING", "官方清单缺少分词器文件，已暂停下载。")
+    if "processor" in row["components"] and not names.intersection({
+            "preprocessor_config.json", "processor_config.json", "feature_extractor_config.json"}):
+        raise ModelFailure("MODEL_PROCESSOR_MISSING", "官方清单缺少处理器配置，已暂停下载。")
+    if not 1 <= len(selected) <= FILE_LIMIT or len(names) != len(selected):
+        raise ModelFailure("HF_MANIFEST_INVALID")
+    return sorted(selected, key=lambda f: (f["path"].endswith(".safetensors"), f["path"]))
+
+
 def public_model(row, stop, deadline):
     repo = row["repoId"]
     if not repo_id(repo) or "checkpoint" in row["components"]:
-        raise ValueError("请指定已核实的服务器模型路径。")
-    ref = ("huggingface", "model", repo, row["requested"] or row.get("pinned", ""), "")
+        raise ModelFailure("MODEL_REPOSITORY_UNRESOLVED", "无法确认模型仓库，请填写组织/模型名或指定服务器路径。")
+    revision = row.get("pinned") or row["requested"] or "main"
+    if not _REV.fullmatch(revision) or ".." in revision:
+        raise ModelFailure("HF_MANIFEST_INVALID")
+    ref = ("huggingface", "model", repo, revision, "")
     def fetch(url, max_bytes=1024 * 1024):
         return read_public_resource(url, stop=stop, deadline=deadline, max_bytes=max_bytes, allow_query="?" in url)
-    pin, tree, source = _huggingface(ref, fetch)
-    files, _ = _pick({"files": tree, "ref": ref}, "model", "")
-    if "weights" not in row["components"] and not files:
-        files = [f for f in tree.values() if f["path"].endswith((".json", ".txt", ".model", ".jinja", ".tiktoken"))]
-    files = [f for f in files if "/" not in f["path"] and not f["path"].endswith((".pt", ".pth", ".ckpt", ".gguf", ".bin"))]
-    if "weights" not in row["components"]:
-        files = [f for f in files if not f["path"].endswith((".safetensors", ".index.json"))]
-    elif not any(f["path"].endswith(".safetensors") for f in files):
-        raise ValueError("未找到可安全自动核验的 safetensors 权重，请人工核实模型格式。")
-    if not 1 <= len(files) <= FILE_LIMIT:
-        raise ValueError("模型文件清单不完整或超过上限。")
+    if model_hub.available():
+        manifest = model_hub.call(repo, revision, stop, deadline)
+        pin = manifest.get("sha") or ""
+        if not COMMIT.fullmatch(pin) or COMMIT.fullmatch(revision) and revision != pin:
+            raise ModelFailure("HF_MANIFEST_INVALID")
+        pin, tree, source = _hf_files("", repo, pin, manifest["files"])
+    else:
+        try:
+            pin, tree, source = _huggingface(ref, fetch)
+        except DatasetTransferError as exc:
+            raise model_hub.transfer_failure(exc) from None
+        except ValueError as exc:
+            raise ModelFailure("HF_RESTRICTED" if str(exc) == "public immutable revision" else "HF_MANIFEST_INVALID") from None
+    files = model_files(row, tree.values())
     return {"id": "model_" + row["key"], "kind": "model", "label": repo, "source": source, "provider": "huggingface",
             "repoId": repo, "repoKind": "model", "revision": pin, "files": files}

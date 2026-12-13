@@ -434,6 +434,10 @@
           <div class="form-grid host"><label>代码目录<input name="codeDir" placeholder="本机或 SSH 服务器上的路径" autocomplete="off"></label><label>并行任务数<input name="maxParallel" type="number" min="1" max="8" value="2" required></label></div>
           <label>共享资产目录（可选）<input name="assetRoot" maxlength="1200" placeholder="/data/hubo/assets" autocomplete="off" spellcheck="false" aria-describedby="asset-root-help"></label>
           <p class="field-help" id="asset-root-help">数据、模型、源码和评测资源在此分类管理，供同一 SSH 账号的各任务复用。留空时使用代码目录下的 assets。</p>
+          <label class="check-label"><input type="checkbox" name="modelAutoDownload" checked>自动下载缺失的公开模型</label>
+          <p class="field-help">先核验已有副本。大型模型可能需要数十 GB 流量及服务器空间。关闭后仍可手动下载。</p>
+          <label>模型备用来源（可选）<input name="modelMirror" type="url" maxlength="300" placeholder="https://mirror.example.org" autocomplete="off" spellcheck="false"></label>
+          <p class="field-help">仅填你信任的 Hugging Face 兼容 HTTPS 主机。官方网络异常时只取带官方 SHA256 的文件，不向备用来源发送令牌。</p>
           <label>数据与模型准备时限（小时）<input name="dataPreparationBudgetHours" type="number" min="1" max="168" step="1" value="6" required aria-describedby="data-preparation-budget-help"></label>
           <p class="field-help" id="data-preparation-budget-help">远程研究在启动实验前准备和核验数据与模型的时间单独计算，默认最多 6 小时。实验按各任务的每轮预算运行。</p>
           <label>远程 Python 路径（可选）<input name="remotePython" placeholder="/opt/conda/envs/research/bin/python" autocomplete="off" spellcheck="false" aria-describedby="remote-python-help"></label>
@@ -492,8 +496,9 @@
 
   <dialog id="model-path-dialog" aria-labelledby="model-path-title">
     <form id="model-path-form">
-      <header class="dialog-head"><div><h2 id="model-path-title">指定服务器路径</h2><p id="model-path-name"></p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
+      <header class="dialog-head"><div><h2 id="model-path-title">指定模型来源</h2><p id="model-path-name"></p></div><button type="button" class="icon-button close" aria-label="关闭" data-action="close"><span data-icon="close"></span></button></header>
       <div class="dialog-body">
+        <label id="model-repo-field" hidden>Hugging Face 仓库 ID<input name="repoId" maxlength="193" autocomplete="off" spellcheck="false" placeholder="组织/模型名"><span class="field-help">与服务器路径二选一。填写后按运行设置自动准备该模型。</span></label>
         <label>模型目录或检查点的绝对路径<input name="path" maxlength="500" autocomplete="off" spellcheck="false" placeholder="/data/hubo/assets/models/…"></label>
         <p class="field-help">仅对本任务生效。留空恢复自动查找。保存后使用所选 Python 环境离线核验，不会启动实验。</p>
         <p class="form-error" id="model-path-error" role="alert"></p>
