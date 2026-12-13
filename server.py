@@ -33,6 +33,7 @@ from baseline_reproduction import reproduce_baseline, validate_baseline_code, va
 from connections import ConnectionMonitor, check_ai
 from evaluation import evaluate, literature_rows, metric_specs
 from experiment_plan import STAGES, preflight_execution_plan, suggest_execution_mode, validate_execution_plan
+import experiment_repair as repair
 from github_client import GitHubClient
 from github_datasets import discover_datasets, is_github_explanatory_media_source, is_github_non_dataset_source
 from gpu_resources import GPU_WAITING, list_remote_gpus, normalize_gpu_uuid
@@ -60,7 +61,7 @@ from research_logs import RECENT_LOGS, ResearchLogs
 from resource_discovery import RESOURCE_PHASE, blocked_resource_kinds, discover_catalog, resolve_requirements, resolve_route_media
 from resource_requirements import RESOURCE_BLOCKER_LIMIT, parse_resource_blocker
 from researchers import AUTHOR_PROFILE_FIELDS, author_profile, author_selection, new_researcher
-from runner import run_experiment
+from runner import STOPPED, run_experiment
 from submission import build_submission
 from windows_credentials import CredentialStore, CredentialStoreError
 
@@ -87,7 +88,8 @@ ACTIVE = {"planning", "running"}
 FINISHED = {"completed", "failed", "stopped"}
 GUIDED_RECOVERABLE = {"literature_error": "literature", "design_error": "design"}
 PRE_DEPLOYMENT_STAGES = {"literature", "data", "baseline", "baseline_review", "design", "candidate_review", "choose"}
-WORKFLOW_PREPARED_FIELDS = ("preparedDatasets", "preparedResources", "preparedModels", "datasetPreparationSeconds", "workflowDataScope")
+WORKFLOW_PREPARED_FIELDS = ("preparedDatasets", "preparedResources", "preparedModels", "preparedModelRevisions",
+                            "datasetPreparationSeconds", "workflowDataScope")
 WORKFLOW_EXECUTION_RESOURCES = {"baseline", "code", "model", "generator", "scorer"}
 AUTO_RETRY_LIMIT = 15
 DATASET_LOOKUP_LIMIT = 3
@@ -748,6 +750,9 @@ class Workspace:
             if existing_workspace:
                 self._recover_execution_blocker(task)
                 guided = task.get("guided") or {}
+                repairs = guided.get("experimentRepair") or {}
+                if repairs.get("status") in {"diagnosing", "checking", "running", "queued"}:
+                    repairs.update(status="paused", message="工作台已重启，自动修复暂停。请核对上次记录后继续。")
                 discovery = guided.get("literatureDiscovery") or {}
                 if discovery.get("status") == "searching":
                     discovery.update(status="paused", message="上次检索随工作台重启而暂停，可重新检索。")
@@ -1120,7 +1125,8 @@ class Workspace:
                 task_detail = dict(task, evaluation=assessment, **ai_selection, **lifecycle)
                 if task_detail.get("guided"):
                     task_detail["guided"] = {key: value for key, value in task["guided"].items()
-                                             if key not in {"codeGeneration", "lastExperiment", "resourcePlan"}}
+                                             if key not in {"codeGeneration", "lastExperiment", "resourcePlan",
+                                                            "repairOriginal", "repairPending"}}
                 detail = copy.deepcopy(task_detail)
                 if detail.get("reproduction"):
                     detail["reproduction"]["papers"] = [{key: paper.get(key, "") for key in PAPER_PUBLIC_FIELDS}
@@ -1134,6 +1140,7 @@ class Workspace:
                     detail["guided"]["canRegenerateDirections"] = self._can_regenerate_directions(task)
                     detail["guided"]["resumeStage"] = None if lifecycle["archivedAt"] else guided_resume_stage(task)
                     detail["guided"]["canEditDatasetSources"] = self._can_edit_dataset_sources(task)
+                    detail["guided"]["repairActions"] = self._repair_actions(task)
                     detail["guided"]["ignoredDatasetAliases"] = [row["name"] for row in task["guided"].get("datasets", [])
                                                                 if is_github_explanatory_media_source(row["source"])]
                     detail["guided"]["canRefreshDiskSpace"] = self._can_refresh_disk_space(task)
@@ -1959,6 +1966,7 @@ class Workspace:
                     if guided:
                         guided.pop("executionSteps", None)
                         guided.pop("executionBlocker", None)
+                        guided.pop("repairPending", None)
                     self._record(task, f"任务已出队，开始第 {task['attempt']} 轮研究。")
                 if preparing_datasets:
                     guided["dataPreparation"] = {"status": "running", "total": len(_experiment_datasets(guided)),
@@ -2927,6 +2935,9 @@ class Workspace:
         guided["modelAssets"] = rows
         settings["preparedModels"] = {name: m["serverPath"] for m in rows if m["status"] == "ready"
                                       for name in (m["repoId"], *m.get("aliases", []))}
+        settings["preparedModelRevisions"] = {
+            name: m["revision"] for m in rows if m["status"] == "ready" and re.fullmatch("[0-9a-f]{40}", m.get("revision") or "")
+            for name in (m["repoId"], *m.get("aliases", []))}
         model_inputs = {(r["id"], r["kind"]) for r in resources}
         for m in rows:
             if m["status"] != "ready":
@@ -3007,6 +3018,220 @@ class Workspace:
                                           recheck=action == "run" and bool(self._workflow_run_blocker(guided)),
                                           note=note)
             return {"status": task["status"], "stage": guided["stage"]}
+
+    def _repair_actions(self, task):
+        guided = task.get("guided") or {}
+        if (guided.get("workflowVersion") != 1 or not guided.get("design") or task["mode"] != "ssh"
+                or task.get("archivedAt") or task["status"] not in ("decision", "stopped", "failed")
+                or not self._task_is_idle(task)):
+            return []
+        state = guided.get("experimentRepair") or {}
+        actions = []
+        current = _workflow_design_identity(guided["design"])
+        same_attempt = state.get("attempt") == task["attempt"]
+        if same_attempt and (guided.get("repairPending") or {}).get("base") == current:
+            actions.extend(["approve", "reject"])
+        elif (task["status"] == "decision" and guided.get("stage") == "finished"
+              and (task.get("lastRunExitCode") or 0) > 0 and not _awaiting_evaluation_route(guided)
+              and not any(m.get("attempt") == task["attempt"] for m in task["metrics"])
+              and (not same_attempt or (len(state.get("history", [])) < repair.LIMIT
+                                        and state.get("status") not in {"review", "rejected"}))
+              and not guided.get("regenerateForInputs") and not guided.get("regenerateForGpu")):
+            fault = self._last_repair_failure(task)
+            aliases = {row.get("alias") for row in fault["requirements"] if row.get("alias")}
+            if repair.can_diagnose(fault, aliases):
+                actions.append("start")
+        if (guided.get("repairOriginal") or {}).get("applied") == current:
+            actions.append("rollback")
+        if same_attempt and state.get("status") in {"review", "failed", "rejected"} and guided.get("stage") == "finished":
+            actions.append("edit")
+        return actions
+
+    @staticmethod
+    def _last_repair_failure(task):
+        _, logs = _experiment_attempt_logs(task)
+        return repair.failure(task, task["lastRunExitCode"], logs or task["logs"][-60:])
+
+    def update_experiment_repair(self, task_id, body):
+        action = body.get("action")
+        with self.lock:
+            original = self._task(task_id, writable=True)
+            if action not in self._repair_actions(original):
+                raise InputError("当前实验状态已变化或已达到修复上限，请刷新后核对。")
+            task = copy.deepcopy(original)
+            guided = task["guided"]
+            state = guided.setdefault("experimentRepair", {})
+            if body.get("repairId", "") != state.get("id", "") or body.get("attempt") != task["attempt"]:
+                raise InputError("修复记录已更新，请刷新任务后重新核对。")
+            if action == "start":
+                self._check_guided_target(guided)
+                settings = self._task_settings(task)
+                if not all(settings.get(k) for k in (*AI_FIELDS, "apiKey")):
+                    raise InputError("请先为任务选择已配置密钥的大模型服务。")
+                fault = self._last_repair_failure(task)
+                if state.get("attempt") != task["attempt"]:
+                    state.clear()
+                state.update(id=uuid4().hex, status="queued", attempt=task["attempt"],
+                             message="正在复核原任务的输入和模型。通过验证的工程修复将自动继续实验。")
+                settings["repairFailure"] = fault
+                self._queue_workflow_step(task, "data", settings, recheck=True, approve=True, note=state["message"])
+                return {"status": task["status"]}
+            if action == "reject":
+                guided.pop("repairPending", None)
+                state.update(status="rejected", message="研究者拒绝补丁，保留当前代码。")
+            else:
+                if action == "approve":
+                    proposed = guided.pop("repairPending")["design"]
+                    note = "研究者同意将补丁送入代码审核，确认运行前会重新核验模型。"
+                    guided.setdefault("repairOriginal", {"design": guided["design"]})["applied"] = _workflow_design_identity(proposed)
+                elif action == "edit":
+                    proposed = guided["design"]
+                    guided.pop("repairPending", None)
+                    note = "已保留原代码并转入人工审核，请检查故障位置和运行计划。"
+                else:
+                    proposed = guided.pop("repairOriginal")["design"]
+                    guided.pop("repairPending", None)
+                    note = "已恢复自动修复前的代码，请重新核对运行计划。"
+                try:
+                    checked = validate_design(proposed)
+                    validate_experiment_baseline(checked, guided["baselineReproduction"])
+                except ValueError as exc:
+                    raise InputError(str(exc)) from None
+                self._reject_secrets(checked)
+                guided.update(design=proposed, stage="candidate_review", error="")
+                guided.pop("executionBlocker", None)
+                guided.pop("executionSteps", None)
+                guided.setdefault("candidateImplementation", {}).update(status="ready", message=note)
+                self.workflow_inputs.pop(task_id, None)
+                state.update(status={"approve": "approved", "edit": "manual", "rollback": "rolled_back"}[action], message=note)
+                task.update(status="decision", decision=None, phase="等待研究者核对代码", lastRunExitCode=None)
+            state["id"] = uuid4().hex
+            task.update(updatedAt=timestamp(), summary=summarize_task(task))
+            self._save_workflow_task(task, state["message"])
+            return {"status": task["status"]}
+
+    def _repair_experiment(self, task_id, settings, stop, fault, deadline):
+        """One bounded model call. Only platform-generated edits may advance without a review."""
+        with self.lock:
+            task = self._task(task_id)
+            guided = task["guided"]
+            design = guided["design"]
+            state = guided.setdefault("experimentRepair", {})
+            if state.get("attempt") != task["attempt"]:
+                state.clear()
+                guided.pop("repairPending", None)
+            state.update(attempt=task["attempt"], id=uuid4().hex)
+            history = state.setdefault("history", [])
+            models = repair.ready_models(guided, settings)
+            if history and history[-1].get("status") == "running":
+                history[-1].update(status="retry_failed", finishedAt=timestamp(),
+                                   result=f"续跑仍失败，退出码 {fault['exitCode']}。")
+            if fault["exitCode"] == 69 and fault["requirements"] and not repair.can_diagnose(fault, models):
+                message = "原任务要求的模型仍未全部核验，请核对资源绑定。未更改实验代码。"
+                state.update(status="review", message=message)
+                return None, message
+            key = repair.fingerprint(fault, models, design)
+            if len(history) >= repair.LIMIT or any(h["key"] == key and h.get("status") not in ("failed", "paused") for h in history):
+                message = ("自动修复已达到 3 轮上限。" if len(history) >= repair.LIMIT else
+                           "故障、代码和模型证据没有变化，停止重复尝试。") + "请研究者核对修复记录。"
+                state.update(status="review", message=message)
+                return None, message
+            base = _workflow_design_identity(design)
+            record = {"key": key, "round": len(history)+1, "model": settings["aiModel"],
+                      "step": fault["step"], "exitCode": fault["exitCode"], "startedAt": timestamp(),
+                      "base": base, "requirements": [r.get("alias") or r["role"] for r in fault["requirements"]]}
+            history.append(record)
+            snapshot = {"mode": task["mode"], "guided": {"design": design}}
+
+        def update(status, message, **fields):
+            with self.lock:
+                state.update(status=status, message=message)
+                record.update(status=status, message=message, **fields)
+                task["phase"] = "实验自动诊断与修复"
+                self._record(task, f"[修复 {record['round']}/{repair.LIMIT}] {message}", source="runner", settings=settings)
+                self._save()
+
+        try:
+            update("diagnosing", f"正在使用 {settings['aiModel']} 核对报错、模型绑定与相关代码。")
+            if stop.is_set():
+                raise InterruptedError()
+            remaining = deadline-time.monotonic()
+            if remaining <= 1:
+                raise ValueError("剩余实验预算不足，已保留代码。")
+            fixes = repair.candidates(design, fault, models)
+            safe_fault = self._nonsecret_value(fault, settings)
+            self._reject_secrets([design["files"], models], settings)
+            aliases = [r["alias"] for r in fault["requirements"] if r.get("alias") in models]
+            if aliases:
+                update("checking", "正在核对模型实际目录、配置和权重分片。")
+                observed = repair.smoke_test(settings, design, aliases,
+                                             lambda event: self._events(task_id, event, settings), stop,
+                                             min(deadline, time.monotonic()+120))
+                for name, count in observed.items():
+                    models[name]["verifiedWeightFiles"] = count
+                update("diagnosing", "实验服务器模型文件抽检通过，正在定位代码中的失败条件。", observed=observed)
+            remaining = deadline-time.monotonic()
+            if remaining <= 1 or stop.is_set():
+                if stop.is_set():
+                    raise InterruptedError()
+                raise ValueError("实验预算已用尽，保留原代码。")
+            response = repair.request_patch(snapshot, settings, safe_fault, models, fixes, history[:-1], stop,
+                                            min(remaining, 240))
+            if stop.is_set():
+                raise InterruptedError()
+            self._reject_secrets(response, settings)
+            if not isinstance(response, dict):
+                raise ValueError("没有收到有效的修复建议。")
+            diagnosis = str(response.get("diagnosis") or "").strip()[:1200]
+            reason = str(response.get("reason") or "").strip()[:900]
+            if not diagnosis:
+                raise ValueError("模型没有给出可核对的诊断依据。")
+            update("checking", "正在核对改动范围、文献基线和运行入口。", diagnosis=diagnosis, reason=reason)
+            candidate, automatic, diff = repair.make_patch(design, response, fixes)
+            if not candidate:
+                message = "需要研究者核对，未修改代码。" + diagnosis[:180]
+                update("review", message)
+                return None, message
+            self._reject_secrets(candidate, settings)
+            candidate = repair.check_patch(guided, candidate, settings)
+            new_id = _workflow_design_identity(candidate)
+            if any(h["base"] == new_id for h in history):
+                raise ValueError("补丁会回到已失败的代码版本，停止循环修复。")
+            update("checking", "语法、入口参数和基线检查通过。", diff=diff, candidate=new_id)
+            if not automatic:
+                message = "补丁可能影响研究方案或超出自动修复范围，请研究者查看差异并裁决。"
+                with self.lock:
+                    guided["repairPending"] = {"base": base, "design": candidate}
+                    update("review", message)
+                return None, message
+            update("checking", "正在实验服务器用任务解释器检查代码和模型文件。")
+            checks = repair.smoke_test(settings, candidate, aliases, lambda event: self._events(task_id, event, settings),
+                                       stop, min(deadline, time.monotonic()+120))
+            with self.lock:
+                if stop.is_set():
+                    raise InterruptedError()
+                if (time.monotonic() >= deadline or self.tasks.get(task_id) is not task
+                        or _workflow_design_identity(guided["design"]) != base
+                        or not self._guided_target_matches(guided, settings)):
+                    raise ValueError("任务目标、代码或预算已变化，未自动应用。")
+                if (guided.get("repairOriginal") or {}).get("applied") != base:
+                    guided["repairOriginal"] = {"design": design}
+                guided["repairOriginal"]["applied"] = new_id
+                guided["design"] = candidate
+                guided.pop("executionBlocker", None)
+                guided.pop("repairPending", None)
+                settings["workflowApprovedDesign"] = new_id
+                task["lastRunExitCode"] = None
+                task.pop("gpuAllocation", None)
+                update("running", "验证通过，已保存原版本并按原运行计划继续实验。", checks=checks, checkedAt=timestamp())
+            return candidate, ""
+        except InterruptedError:
+            update("paused", "修复已停止，未执行待验证的补丁。")
+            raise
+        except (ValueError, RuntimeError, TimeoutError, OSError, RecursionError) as exc:
+            message = self._nonsecret_text(str(exc), settings=settings)[:350] or "修复没有通过验证。"
+            update("failed", message)
+            return None, "自动修复未完成。" + message
 
     def _save_research_chat(self, task, turns, *, analysis=None):
         guided = task["guided"]
@@ -4012,6 +4237,7 @@ class Workspace:
         started_at = timestamp()
         status, reason = "failed", "实验未完成。"
         launcher_exit_code = None
+        repair_reason = ""
         prestart_failed = False
         preparing_data = False
         data_phase = False
@@ -4217,6 +4443,11 @@ class Workspace:
             regenerate = guided and (guided.get("regenerateForGpu") or guided.get("regenerateForInputs"))
             workflow_enabled = bool(guided and guided.get("workflowVersion") == 1)
             environment = None
+            if settings.get("repairFailure") and (regenerate or not _workflow_execution_approved(guided, settings)):
+                status, reason = "candidate_review", "实验输入或原代码已变化，暂停定向修复，请先重新审核。"
+                with self.lock:
+                    self.tasks[task_id]["guided"]["experimentRepair"].update(status="paused", message=reason)
+                return
             if guided and (not design or regenerate):
                 if workflow_enabled:
                     candidate_phase = True
@@ -4276,6 +4507,7 @@ class Workspace:
                     data_phase = False
                 elif not required:
                     settings["preparedModels"] = {}
+                    settings["preparedModelRevisions"] = {}
                 blocker = self._workflow_run_blocker(guided)
                 if candidate_phase or not _workflow_execution_approved(guided, settings) or blocker:
                     status = "candidate_review"
@@ -4365,11 +4597,50 @@ class Workspace:
             if guided:
                 settings["variant"] = snapshot["nextVariant"]
                 settings["evaluationRoute"] = (guided.get("evaluationRoute") or {}).get("id", "")
-                code = run_generated(settings, design, datasets, emit, stop, budget, environment=environment,
-                                     execution_plan=guided.get("executionPlan"),
-                                     resume=not settings.get("restartExecutionPlan"),
-                                     prepared_datasets=settings.get("preparedDatasets"),
-                                     prepared_resources=settings.get("preparedResources", ()))
+                deadline = execution_started + budget
+                fault = settings.pop("repairFailure", None)
+                while True:
+                    if fault:
+                        design, repair_reason = self._repair_experiment(task_id, settings, stop, fault, deadline)
+                        if not design:
+                            status, reason = "decision", repair_reason
+                            return
+                        with self.lock:
+                            live = self.tasks[task_id]
+                            live["guided"]["stage"] = "deploy"
+                            live.update(phase="验证通过，继续部署实验", progress=0)
+                            live["guided"].pop("remoteOutputPath", None)
+                            live["guided"].pop("remotePath", None)
+                    if stop.is_set():
+                        status, reason = "stopped", "已停止实验。"
+                        return
+                    run_logs = []
+                    def collect(event):
+                        if event.get("kind") == "log":
+                            run_logs.append({"source": "runner", "message": str(event.get("message", ""))[:4000]})
+                            del run_logs[:-50]
+                        emit(event)
+
+                    code = run_generated(settings, design, datasets, collect, stop,
+                                         max(0, deadline-time.monotonic()) if fault else budget,
+                                         environment=environment, execution_plan=guided.get("executionPlan"),
+                                         resume=not settings.get("restartExecutionPlan"),
+                                         prepared_datasets=settings.get("preparedDatasets"),
+                                         prepared_resources=settings.get("preparedResources", ()))
+                    if (code in (0, STOPPED, GPU_WAITING) or stop.is_set() or not workflow_enabled
+                            or not _workflow_execution_approved(dict(guided, design=design), settings)
+                            or not all(settings.get(k) for k in (*AI_FIELDS, "apiKey"))):
+                        break
+                    with self.lock:
+                        live = self.tasks[task_id]
+                        fault = repair.failure(live, code, run_logs)
+                        available = repair.ready_models(live["guided"], settings)
+                        if (not repair.can_diagnose(fault, available) or _awaiting_evaluation_route(live["guided"])
+                                or any(m.get("attempt") == live["attempt"] for m in live["metrics"])):
+                            break
+                        live["lastRunExitCode"] = code
+                        launcher_exit_code = code
+                        live.pop("gpuAllocation", None)
             else:
                 code = run_experiment(snapshot["mode"], settings, snapshot["command"], emit, stop, budget, snapshot["nextVariant"])
             if code == GPU_WAITING:
@@ -4481,6 +4752,8 @@ class Workspace:
                     baseline = guided.get("baselineReproduction") or {}
                     choose_baseline = workflow and baseline.get("status") in {"optional", "failed", "needs_confirmation"}
                     if choose_baseline:
+                        if settings.get("repairFailure"):
+                            guided["experimentRepair"].update(status="paused", message="需要重新确认文献基线，已暂停修复。")
                         guided.update(stage="baseline_review", error="")
                         self._remember_workflow_inputs(task_id, settings)
                         task.update(status="decision", phase=_baseline_review_phase(baseline), decision=None)
@@ -4501,6 +4774,8 @@ class Workspace:
                     self._dispatch()
                     return
                 if status == "candidate_review" and not stopped:
+                    if settings.get("repairFailure"):
+                        guided["experimentRepair"].update(status="paused", message=reason)
                     guided.update(stage="candidate_review", error="")
                     receipt = guided.setdefault("candidateImplementation", {})
                     receipt.update(status="ready", message=reason)
@@ -4550,9 +4825,17 @@ class Workspace:
                 duration = round(time.monotonic() - started, 1)
                 attempt_duration = round(duration + (0 if data_phase else settings.get("datasetPreparationSeconds", 0)), 1)
                 blocker = _current_execution_blocker(task) if status in {"decision", "completed"} else None
-                if blocker:
+                if blocker and not repair_reason:
                     status, reason = "decision", _execution_blocker_reason(blocker, launcher_exit_code)
                 if guided:
+                    repair_state = guided.get("experimentRepair") or {}
+                    if (repair_state.get("attempt") == task["attempt"]
+                            and repair_state.get("status") in {"queued", "diagnosing", "checking", "running"}):
+                        succeeded = launcher_exit_code == 0 and not stopped and not blocker
+                        repair_state.update(status="success" if succeeded else "paused" if stopped else "failed",
+                                            message="验证通过，修复后实验正常退出。" if succeeded else reason)
+                        if repair_state.get("history"):
+                            repair_state["history"][-1].update(result=repair_state["message"], finishedAt=timestamp())
                     steps = guided.get("executionSteps", [])
                     if status in {"decision", "stopped", "failed"}:
                         for row in steps:
@@ -4583,6 +4866,8 @@ class Workspace:
                     task["phase"] = "数据与模型准备待处理"
                 elif blocker:
                     task["phase"] = "实验输入待核对"
+                if repair_reason:
+                    task["phase"] = "实验修复待裁决"
                 task["activeSeconds"] += duration
                 if status == "completed":
                     task["progress"] = 100
@@ -4615,6 +4900,9 @@ class Workspace:
                 task.update(status="stopped", phase="实验已停止", decision=None)
                 if guided:
                     guided["stage"] = "finished"
+                    repairs = guided.get("experimentRepair") or {}
+                    if repairs.get("status") in {"queued", "running"}:
+                        repairs.update(status="paused", message="研究者已停止修复或续跑。")
                     guided.pop("retry", None)
                     if stage == "data" and guided.get("dataPreparation", {}).get("status") != "ready":
                         guided.setdefault("dataPreparation", {}).update(status="stopped", finishedAt=timestamp(),
@@ -5170,11 +5458,13 @@ class Handler(BaseHTTPRequestHandler):
                 if operation == "restore":
                     return self._json(workspace.restore_task(task_id))
                 return self._json(workspace.delete_task(task_id, body))
-            action = re.fullmatch(r"/api/tasks/([a-z0-9]+)/(stop|decision|decision-chat|draft|journal|benchmarks|profile|authors|package|direction|directions-regenerate|guided-retry|evaluation|literature-discovery|dataset-suggestions|dataset-sources|execution-plan|environment-space|conda-environments|conda-environment|ai-service|gpu|baseline|candidate|models|reproduction)", path)
+            action = re.fullmatch(r"/api/tasks/([a-z0-9]+)/(stop|decision|decision-chat|draft|journal|benchmarks|profile|authors|package|direction|directions-regenerate|guided-retry|evaluation|literature-discovery|dataset-suggestions|dataset-sources|execution-plan|environment-space|conda-environments|conda-environment|ai-service|gpu|baseline|candidate|models|repair|reproduction)", path)
             if action:
                 task_id, name = action.groups()
                 if name == "stop":
                     workspace.stop(task_id)
+                elif name == "repair":
+                    return self._json(workspace.update_experiment_repair(task_id, body))
                 elif name == "decision":
                     workspace.decide(task_id, body)
                 elif name == "decision-chat":

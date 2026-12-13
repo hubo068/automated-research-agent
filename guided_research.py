@@ -1986,6 +1986,8 @@ EXPERIMENT_SAFEGUARDS = (
     "如果设计需要 Hugging Face 权重，在兼容库的 from_pretrained 中传入已确认的完整仓库 ID 字面量或模块级常量，"
     "使用 local_files_only=True，保留协议明确给定的版本。平台会按可识别的仓库 ID 查找本地权重，已确认的模型目录可直接使用。"
     "只用已确认的本地权重。按 preparedModels 的 repoId 从 json.loads(os.environ['RESEARCH_MODEL_PATHS']) 取本地路径，"
+    "有固定提交时从 json.loads(os.environ.get('RESEARCH_MODEL_REVISIONS', '{}')) 按同一键核对版本。"
+    "模型可位于共享缓存的 view 目录或符号链接，不以目录名推断版本。兼容单文件权重与索引列出的所有分片。"
     "或使用静态的 from_pretrained('owner/repo', local_files_only=True)，平台会绑定到核验路径。禁止运行期下载或信任远程模型代码。"
     "使用必须配备的自定义框架和加载器时，只使用已确认的本地资源，并报告实际加载失败或缺失的版本。"
     "数据、权限或硬件不可用时明确报错退出。"

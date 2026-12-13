@@ -1623,6 +1623,11 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
                     files, model_paths = reuse_model_files(files, model_candidates, send)
             if model_paths:
                 run_environment["RESEARCH_MODEL_PATHS"] = json.dumps(model_paths, ensure_ascii=False, sort_keys=True)
+                revisions = {key: value for key, value in settings.get("preparedModelRevisions", {}).items()
+                             if key in model_paths and re.fullmatch(r"[0-9a-f]{40}", value)}
+                if revisions:
+                    run_environment["RESEARCH_MODEL_REVISIONS"] = json.dumps(revisions, sort_keys=True)
+                    media_identity["modelRevisions"] = revisions
                 if len(set(model_paths.values())) == 1:
                     run_environment["RESEARCH_MODEL_DIR"] = next(iter(model_paths.values()))
             if not _checkpoint(abort, until):

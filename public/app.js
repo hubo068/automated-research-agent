@@ -625,7 +625,9 @@ function renderDecision(task) {
   const editPreparationLimit = preparationTimedOut
     ? `<button type="button" class="button secondary decision-option" data-action="settings">调整数据与模型准备时限</button>` : '';
   const commandText = $('revised-command')?.value;
-  const changed = setSection('decision-slot', `<section class="decision-panel" aria-label="待研究人员决策"><h3>${icon('decision')}需要研究决策</h3><p>${esc(decision.question)}</p>${commandField}${routeField}<div class="decision-options">${editSources}${editPreparationLimit}${options.map((option) => `<button type="button" class="button secondary decision-option" data-action="decide" data-option="${esc(option.id)}" ${busy.has('decide') ? 'disabled' : ''}>${esc(option.label)}${option.description ? `<small>${esc(option.description)}</small>` : ''}</button>`).join('')}</div></section>`);
+  const repairOption = task.guided && !task.guided.experimentRepair?.history?.length
+    ? repairAction(task, 'start', '诊断修复并续跑', true) : '';
+  const changed = setSection('decision-slot', `<section class="decision-panel" aria-label="待研究人员决策"><h3>${icon('decision')}需要研究决策</h3><p>${esc(decision.question)}</p>${commandField}${routeField}<div class="decision-options">${repairOption}${editSources}${editPreparationLimit}${options.map((option) => `<button type="button" class="button secondary decision-option" data-action="decide" data-option="${esc(option.id)}" ${busy.has('decide') ? 'disabled' : ''}>${esc(option.label)}${option.description ? `<small>${esc(option.description)}</small>` : ''}</button>`).join('')}</div></section>`);
   if (changed && $('revised-command') && typeof commandText === 'string') $('revised-command').value = commandText;
 }
 
@@ -2726,12 +2728,65 @@ function experimentCandidate(task) {
   return `${outcome ? `<p class="experiment-stage-note">${esc(outcome)}</p>` : ''}${modified ? `<p class="short-info">研究者最近保存代码 ${esc(modified)}</p>` : ''}${review}${guidedDesign(task, { workspace: true })}`;
 }
 
+function repairAction(task, name, label, primary = false) {
+  if (!guidedList(task.guided.repairActions).includes(name)) return '';
+  const disabled = busy.has('repair:' + task.id) ? ' disabled' : '';
+  return `<button type="button" class="button ${primary ? 'primary' : 'secondary'}" data-action="experiment-repair" data-option="${name}"${disabled}>${label}</button>`;
+}
+
+function experimentRepair(task) {
+  const state = task.guided.experimentRepair || {};
+  const history = guidedList(state.history);
+  const start = repairAction(task, 'start', '诊断修复并续跑', true);
+  if (!start && !state.status) return '';
+  const labels = { queued: '复核输入', diagnosing: '分析故障', checking: '验证补丁', running: '继续实验',
+    success: '运行通过', review: '待裁决', approved: '待审核运行', rejected: '已拒绝',
+    manual: '人工审核', rolled_back: '已回退', paused: '已暂停', failed: '未通过' };
+  const records = history.map((row, index) => {
+    const head = `第 ${row.round} 轮 · ${row.step} · 退出码 ${row.exitCode}`;
+    const counts = Object.entries(row.checks || row.observed || {}).map(([name, count]) => `${name}（${count} 个权重文件）`).join('、');
+    const diff = row.diff ? `<details data-guided-fold="repair-diff-${index}"><summary>查看代码差异</summary><pre>${esc(row.diff)}</pre></details>` : '';
+    return `<article><strong>${esc(head)}</strong><small>${esc(row.model)}</small>
+      ${[row.diagnosis, row.reason, counts, row.message, row.result].filter(Boolean).map(text => `<p>${esc(text)}</p>`).join('')}${diff}</article>`;
+  }).join('');
+  const actions = [start, repairAction(task, 'approve', '接受补丁并审核代码', true),
+    repairAction(task, 'reject', '拒绝补丁'), repairAction(task, 'edit', '转人工修改'), repairAction(task, 'rollback', '恢复修复前代码')].join('');
+  const explanation = '仅自动应用平台可验证的工程修复。其他建议需要研究者确认，接受后仍须审核并点击运行。';
+  return `<section class="repair-panel" aria-label="实验自动诊断与修复" data-state="${esc(state.status || 'idle')}">
+    <header><h4>自动诊断与修复</h4><span>${state.attempt ? `第 ${esc(state.attempt)} 次实验 · ` : ''}${esc(labels[state.status] || '可诊断')} · ${history.length} / 3 轮</span></header>
+    <p role="status">${esc(state.message || '分析上次失败的日志、模型绑定及相关代码，验证通过后按原计划继续。')}</p>
+    ${records}${actions ? `<small>${explanation}</small><div class="experiment-stage-actions">${actions}</div>` : ''}
+  </section>`;
+}
+
+async function submitExperimentRepair(task, action) {
+  const key = 'repair:' + task.id;
+  if (busy.has(key) || !guidedList(task.guided?.repairActions).includes(action)) return;
+  if (action === 'rollback' && !window.confirm('恢复修复前的实验代码？已保存的日志和修复差异将保留。')) return;
+  const epoch = authEpoch;
+  busy.add(key);
+  render();
+  try {
+    await request(`/api/tasks/${encodeURIComponent(task.id)}/repair`, {
+      action, attempt: task.attempt, repairId: task.guided.experimentRepair?.id || '',
+    }, true, enqueueTimeoutMs);
+    if (epoch !== authEpoch) return;
+    experimentStageSelections.delete(task.id);
+    await refresh();
+    if (epoch === authEpoch) showToast(({ start: '已提交诊断，验证通过后自动续跑', approve: '请审核代码后确认运行',
+      reject: '已保留原代码', edit: '已返回新方法代码审核', rollback: '已恢复修复前的代码' })[action]);
+  } finally {
+    busy.delete(key);
+    if (epoch === authEpoch) render();
+  }
+}
+
 function experimentRuntime(task) {
   const guided = task.guided;
   const pending = !guided.experimentResult && !guidedList(guided.executionSteps).length && !['deploy', 'run'].includes(guided.stage);
   const state = pending ? '尚未启动实验。' : guided.experimentResult?.executionReached === false ? '本轮未进入实验执行。' : '';
   const note = state ? `<p class="experiment-stage-note">${state}</p>` : '';
-  return `${note}${guidedResourceSummary(guided, 'runtime')}${guidedServerDirectories(task)}${guidedTarget(task)}${guidedResources(task, 'environment')}`;
+  return `${experimentRepair(task)}${note}${guidedResourceSummary(guided, 'runtime')}${guidedServerDirectories(task)}${guidedTarget(task)}${guidedResources(task, 'environment')}`;
 }
 
 function canInterveneExperiment(task, group) {
@@ -4687,6 +4742,8 @@ document.addEventListener('click', async (event) => {
         render();
         await refresh();
       }
+    } else if (action === 'experiment-repair' && view.detail) {
+      await submitExperimentRepair(view.detail, button.dataset.option);
     } else if (action === 'experiment-stage' && usesExperimentWorkspace(view.detail || {})) {
       const task = view.detail;
       const key = button.dataset.option;
