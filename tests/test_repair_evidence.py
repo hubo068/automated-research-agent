@@ -83,7 +83,8 @@ class EvidenceTests(unittest.TestCase):
                         raise
                     # Windows without SeCreateSymbolicLinkPrivilege: simulate only readlink/lstat.
                     f.touch()
-                    self.links[f] = src
+                    # Match the substitute name returned by Windows os.readlink.
+                    self.links[f] = "\\\\?\\" + src
             self.paths[alias] = self.paths[repo] = str(folder)
             self.pins[alias] = self.pins[repo] = pin
             self.rows.append(dict(alias=alias, repo=repo, path=str(folder), pin=pin, count=len(names)))
@@ -358,7 +359,7 @@ class EvidenceTests(unittest.TestCase):
         self.save_config()
         link = root / "config.json"
         if self.links:
-            self.links[link] = str(self.project / ".research-task-id")
+            self.links[link] = "\\\\?\\" + str(self.project / ".research-task-id")
         else:
             link.unlink()
             link.symlink_to(self.project / ".research-task-id")

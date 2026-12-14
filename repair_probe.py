@@ -98,7 +98,12 @@ def cache_targets(folder, assets, repo, pin):
             "UNEXPECTED_MEMBER",
         )
         require(item.is_symlink(), "UNEXPECTED_MEMBER")
-        target = Path(os.readlink(item))
+        raw = os.readlink(item)
+        target = Path(raw)
+        # Windows readlink returns the extended-length substitute name. Accept
+        # that spelling only for the exact expected blob, never a resolved alias.
+        if os.name == "nt" and raw == "\\\\?\\" + str(store / target.name):
+            target = store / target.name
         require(
             target.parent == store and re.fullmatch(r"[0-9a-f]{64}(?:\.verified)?", target.name), "EXTERNAL_TARGET"
         )
