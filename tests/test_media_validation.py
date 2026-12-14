@@ -87,6 +87,43 @@ class MediaValidationTests(unittest.TestCase):
                          ('mismatch', 1, 0))
 
     @patch('media_validation.shutil.which', return_value=None)
+    def test_generic_end_decision_is_bound_to_the_verified_annotations_and_media(self, _probe):
+        video = self.write_media('assets/camera/clip.mp4', duration=7)
+        rows = [reference('camera/clip.mp4', duration=9)]
+        digest = 'a' * 64
+        def inspect(approved='', inventory=digest):
+            return validate_media(str(self.assets), rows, inventory_digest=inventory, approved_key=approved)
+        strict = inspect()
+        key = strict['timingReviewKey']
+        self.assertEqual(strict['status'], 'mismatch')
+        self.assertEqual(inspect('f' * 64)['status'], 'mismatch')
+        self.assertEqual(inspect(key, 'b' * 64)['status'], 'mismatch')
+        approved = inspect(key)
+        self.assertEqual(approved['status'], 'verified')
+        self.assertEqual(approved['cutoffLimits'], {'camera/clip.mp4': 7})
+        rows[0]['latest_start_seconds'] = 8
+        self.assertNotIn('timingReviewKey', inspect(key))
+        rows[0].pop('latest_start_seconds')
+        video.write_bytes(_mp4(6))
+        self.assertEqual(inspect(key)['status'], 'mismatch')
+        video.write_bytes(b'invalid media')
+        self.assertNotIn('timingReviewKey', inspect(key))
+
+    @patch('media_validation.shutil.which', return_value=None)
+    def test_multiple_mismatches_show_the_affected_paths_and_block_late_starts(self, _probe):
+        names = ['star/VUOQF.mp4', 'test/b.mp4', 'test/c.mp4']
+        for name in names:
+            self.write_media('assets/' + name, duration=31)
+        rows = [reference(name, duration=33) for name in names]
+        result = validate_media(str(self.assets), rows)
+        self.assertEqual(result['timeMismatchVideos'], 3)
+        for name in names:
+            self.assertIn(name, result['detail'])
+        rows[-1]['start_seconds'] = 32
+        checked = validate_media(str(self.assets), rows, time_policy='clip-at-video-end')
+        self.assertEqual((checked['status'], checked['uncoveredStarts'], checked['clampedVideos']), ('mismatch', 1, 2))
+
+    @patch('media_validation.shutil.which', return_value=None)
     def test_matched_paths_are_distinguished_from_unreadable_and_short_videos(self, _probe):
         self.write_media('assets/collection/short.mp4', duration=3)
         self.write_media('assets/collection/valid.mp4')

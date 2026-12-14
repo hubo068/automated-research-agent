@@ -625,8 +625,8 @@ function renderDecision(task) {
   const editPreparationLimit = preparationTimedOut
     ? `<button type="button" class="button secondary decision-option" data-action="settings">调整数据与模型准备时限</button>` : '';
   const commandText = $('revised-command')?.value;
-  const repairOption = task.guided && !task.guided.experimentRepair?.history?.length
-    ? repairAction(task, 'start', '诊断修复并续跑', true) : '';
+  const repairOption = task.guided ? repairAction(task, 'investigate', '补充取证并续跑', true)
+    || repairAction(task, 'start', '诊断修复并续跑', true) : '';
   const changed = setSection('decision-slot', `<section class="decision-panel" aria-label="待研究人员决策"><h3>${icon('decision')}需要研究决策</h3><p>${esc(decision.question)}</p>${commandField}${routeField}<div class="decision-options">${repairOption}${editSources}${editPreparationLimit}${options.map((option) => `<button type="button" class="button secondary decision-option" data-action="decide" data-option="${esc(option.id)}" ${busy.has('decide') ? 'disabled' : ''}>${esc(option.label)}${option.description ? `<small>${esc(option.description)}</small>` : ''}</button>`).join('')}</div></section>`);
   if (changed && $('revised-command') && typeof commandText === 'string') $('revised-command').value = commandText;
 }
@@ -1811,11 +1811,13 @@ function guidedMediaVerification(check, evidence) {
   const paths = Number.isInteger(check.matchedPaths) && Number.isInteger(check.total) && check.total > 0
     ? ` · 路径匹配 ${numberLabel(check.matchedPaths)}/${numberLabel(check.total)}` : '';
   const detail = check.detail || evidence;
+  const cutoff = check.timePolicy === 'clip-at-video-end' && check.clampedVideos > 0
+    ? ` · ${numberLabel(check.clampedVideos)} 项采用实际片尾，原标注保留` : '';
   const file = check.shape === 'file';
   const label = file ? '核验文件路径' : '核验目录路径';
   const path = typeof check.path === 'string' && check.path.startsWith('/')
     ? `<dl><div data-server-directory><dt>${label}</dt><dd><code>${esc(check.path)}</code><button type="button" class="button secondary" data-action="copy-server-directory" data-id="${esc(check.alias)}" data-option="${file ? 'media-file' : 'media-directory'}" aria-label="复制${label}">复制</button></dd></div></dl>` : '';
-  return `<br>${esc(statuses[check.status] || '视频核验待处理')}${count}${paths}${detail ? `<br>${esc(detail)}` : ''}${path}`;
+  return `<br>${esc(statuses[check.status] || '视频核验待处理')}${count}${paths}${cutoff}${detail ? `<br>${esc(detail)}` : ''}${path}`;
 }
 
 function guidedResourceSummary(guided, scope = '') {
@@ -1854,6 +1856,9 @@ function guidedResourceSummary(guided, scope = '') {
     return `<li><strong>${esc(row.label)}</strong> · ${esc(labels[row.kind] || row.kind)}${status}</li>`;
   });
   const waiting = requirements.filter(({ id }) => !listed.has(id)).map((row) => {
+    if (row.alias && guided.verifiedAnnotationInputs?.[row.id] === row.alias) {
+      return `<li><strong>${esc(row.label)}</strong> · 已选标注 · 文件摘要与完整视频引用清单已核实</li>`;
+    }
     const check = row.role === 'video' && findCheck({ ...row, requirementId: row.id }, row.alias);
     const status = check ? guidedMediaVerification(check, row.detail) : ` · 待准备<br>${esc(row.detail)}`;
     return `<li><strong>${esc(row.label)}</strong> · ${esc(labels[row.role] || row.role)} · ${esc(row.routeLabel || '公共输入')}${status}</li>`;
@@ -2724,8 +2729,11 @@ function experimentCandidate(task) {
   const review = !task.archivedAt && guided.canReviewCandidate
     ? `<div class="experiment-stage-actions"><button type="button" class="button primary" data-action="approve-candidate"${guided.stage === 'data_error' ? ' disabled title="请先补齐模型"' : disabled}>${icon('play')}运行实验</button>${guided.canEditExecutionPlan ? `<button type="button" class="button secondary" data-action="edit-execution-plan"${disabled}>${icon('plan')}配置运行计划</button>` : ''}<button type="button" class="button secondary" data-action="regenerate-candidate"${disabled}>${icon('refresh')}重新生成代码</button></div>` : '';
   const outcome = implementation?.message || (!guided.design ? '等待新方法实现。' : '');
+  const cutoff = guidedList(guided.automaticResources).some(row => row.timePolicy === 'clip-at-video-end' && row.clampedVideos);
+  const timingNote = cutoff && review
+    ? '<p class="experiment-stage-note">本任务采用片尾截止规则。运行前请核对代码读取了 RESEARCH_MEDIA_TIMING_FILE，基线和候选共用同一份截止时间，保留全部问题和原始标注。</p>' : '';
   const modified = timeLabel(implementation?.researcherEditedAt);
-  return `${outcome ? `<p class="experiment-stage-note">${esc(outcome)}</p>` : ''}${modified ? `<p class="short-info">研究者最近保存代码 ${esc(modified)}</p>` : ''}${review}${guidedDesign(task, { workspace: true })}`;
+  return `${outcome ? `<p class="experiment-stage-note">${esc(outcome)}</p>` : ''}${timingNote}${modified ? `<p class="short-info">研究者最近保存代码 ${esc(modified)}</p>` : ''}${review}${guidedDesign(task, { workspace: true })}`;
 }
 
 function repairAction(task, name, label, primary = false) {
@@ -2734,12 +2742,40 @@ function repairAction(task, name, label, primary = false) {
   return `<button type="button" class="button ${primary ? 'primary' : 'secondary'}" data-action="experiment-repair" data-option="${name}"${disabled}>${label}</button>`;
 }
 
+function serverEvidence(row) {
+  const info = row.evidence;
+  if (!info) return '';
+  const outcomes = { CACHE_LINK_OUTSIDE_MODEL_DIR: '共享缓存链接解析到模型目录外',
+    NO_LAYOUT_CONFLICT: '未发现目录归属冲突', EXTERNAL_TARGET: '链接目标未经授权',
+    VIEW_MANIFEST_MISMATCH: '文件清单与固定版本不符', REVISION_MISMATCH: '版本不一致',
+    BINDING_MISMATCH: '部署绑定不一致', INDEX_MISMATCH: '权重索引与分片不一致',
+    SOURCE_MISMATCH: '部署源码与当前代码不一致', DEPLOYMENT_AMBIGUOUS: '无法唯一确定失败目录',
+    ASSET_ROOT_CHANGED: '资产目录已变更', UNTRUSTED_ROOT: '模型根目录无法核实' };
+  const summary = info.error ? outcomes[info.error] || info.error : `${info.run} · ${info.sourceMatches ? '部署源码一致' : '源码待核实'}`;
+  const rows = Object.entries(info.models || {}).map(([name, item]) => {
+    const facts = [outcomes[item.finding] || item.finding, item.exception,
+      item.aliasMatches && item.repoMatches ? '别名与仓库绑定一致' : '',
+      item.pinMatches ? '固定版本一致' : '', item.viewVerified ? '缓存清单一致' : '',
+      item.configObject ? `配置可读（目录${item.configInside ? '内' : '外'}）` : '',
+      Number.isInteger(item.weights) ? `权重 ${item.weights} 个，目录外 ${item.weightsOutside ?? '待核对'} 个` : '',
+      item.indexMatches ? '权重布局核验通过' : ''].filter(Boolean);
+    return `<p><b>${esc(name)}</b> · ${esc(facts.join('，'))}</p>`;
+  }).join('');
+  const lines = guidedList(row.guardLines).map(g => `${g.file} 第 ${g.line} 行`).filter((v,i,a) => a.indexOf(v) === i);
+  const views = guidedList(row.cacheViews);
+  const result = views.length ? `<p>独立模型目录已验证，创建 ${views.filter(v => v === 'created').length} 个，复用 ${views.filter(v => v === 'reused').length} 个。本轮使用新目录，原代码和共享缓存未变。</p>` : '';
+  return `<div class="repair-evidence"><b>服务器只读取证</b><p>${esc(summary)}</p>${rows}
+    ${lines.length ? `<p>相关路径检查 · ${esc(lines.join('、'))}</p>` : ''}
+    <small>依据失败部署保存的配置和当前文件，无法还原程序捕获后未输出的异常。</small>${result}</div>`;
+}
+
 function experimentRepair(task) {
   const state = task.guided.experimentRepair || {};
   const history = guidedList(state.history);
-  const start = repairAction(task, 'start', '诊断修复并续跑', true);
+  const start = repairAction(task, 'investigate', '补充取证并续跑', true)
+    || repairAction(task, 'start', '诊断修复并续跑', true);
   if (!start && !state.status) return '';
-  const labels = { queued: '复核输入', diagnosing: '分析故障', checking: '验证补丁', running: '继续实验',
+  const labels = { queued: '复核输入', diagnosing: '分析故障', collecting: '只读取证', rediagnosing: '二次诊断', checking: '验证修复', running: '继续实验',
     success: '运行通过', review: '待裁决', approved: '待审核运行', rejected: '已拒绝',
     manual: '人工审核', rolled_back: '已回退', paused: '已暂停', failed: '未通过' };
   const records = history.map((row, index) => {
@@ -2747,7 +2783,9 @@ function experimentRepair(task) {
     const counts = Object.entries(row.checks || row.observed || {}).map(([name, count]) => `${name}（${count} 个权重文件）`).join('、');
     const diff = row.diff ? `<details data-guided-fold="repair-diff-${index}"><summary>查看代码差异</summary><pre>${esc(row.diff)}</pre></details>` : '';
     return `<article><strong>${esc(head)}</strong><small>${esc(row.model)}</small>
-      ${[row.diagnosis, row.reason, counts, row.message, row.result].filter(Boolean).map(text => `<p>${esc(text)}</p>`).join('')}${diff}</article>`;
+      ${[row.diagnosis, row.reason].filter(Boolean).map(text => `<p>${esc(text)}</p>`).join('')}
+      ${serverEvidence(row)}${row.secondDiagnosis ? `<strong>二次诊断 · ${esc(row.secondModel)}</strong>` : ''}
+      ${[row.secondDiagnosis, row.secondReason, counts, row.message, row.result].filter(Boolean).map(text => `<p>${esc(text)}</p>`).join('')}${diff}</article>`;
   }).join('');
   const actions = [start, repairAction(task, 'approve', '接受补丁并审核代码', true),
     repairAction(task, 'reject', '拒绝补丁'), repairAction(task, 'edit', '转人工修改'), repairAction(task, 'rollback', '恢复修复前代码')].join('');
@@ -2773,7 +2811,7 @@ async function submitExperimentRepair(task, action) {
     if (epoch !== authEpoch) return;
     experimentStageSelections.delete(task.id);
     await refresh();
-    if (epoch === authEpoch) showToast(({ start: '已提交诊断，验证通过后自动续跑', approve: '请审核代码后确认运行',
+    if (epoch === authEpoch) showToast(({ start: '已提交诊断，验证通过后自动续跑', investigate: '已提交只读取证，验证通过后自动续跑', approve: '请审核代码后确认运行',
       reject: '已保留原代码', edit: '已返回新方法代码审核', rollback: '已恢复修复前的代码' })[action]);
   } finally {
     busy.delete(key);
@@ -4564,6 +4602,8 @@ async function taskAction(action, option) {
   const command = option === 'revise' ? $('revised-command')?.value.trim() : '';
   const routes = guidedList(task.guided?.inputRequirements?.routes);
   const evaluationRouteId = option === 'revise' ? $('evaluation-route-select')?.value : '';
+  if (action === 'decide' && option?.startsWith('media-end-') &&
+      !window.confirm('确认对本任务采用片尾截止规则？只对本次核验中超出片尾的时间取较早值，保留原标注和全部样本。平台将复核视频并更新代码，待你审核后运行。')) return;
   if (action === 'decide' && option === 'revise' && routes.length && !evaluationRouteId) {
     showToast('请先选择本轮评测路线', true);
     $('evaluation-route-select')?.focus();

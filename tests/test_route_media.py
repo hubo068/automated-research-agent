@@ -110,6 +110,137 @@ class RouteMediaTests(unittest.TestCase):
         self.assertEqual(missing["evidence"], "时间基准未核实")
         self.launch.assert_not_called()
 
+    def _preview_failure(self, *, legacy=False):
+        self.workspace.default_ai_service_id = ""
+        self.workspace.workflow_inputs = {}
+        self.guided.update(workflowVersion=1, baselineReproduction={"status": "skipped"})
+        self.guided["datasets"][0]["source"] = "https://example.org/ovo_bench_new.json"
+        message = json.dumps({"requirements": [
+            {"role": "annotation", "alias": "ovo_bench_new.json", "label": "ovo_bench_new.json",
+             "stage": "freeze", "detail": "标注、视频相对路径或时间核验失败：ValueError"},
+            {"role": "video", "alias": "ovo_bench_src_videos", "label": "ovo_bench_src_videos",
+             "stage": "freeze", "detail": "需要与标注匹配且可解码的带时标视频"}], "routes": []})
+        server._capture_input_requirements(self.guided, message, "run")
+        self.guided["inputRepairReason"] = message
+        annotation, video = server._active_input_requirements(self.guided)
+        self.assertEqual(annotation["role"], "data")
+        if legacy:
+            annotation.pop("annotation")
+            annotation.update(role="unknown", id="preview-1-annotation")
+        contract = {"references": [_MEDIA], "complete": True, "notes": [],
+                    "trusted_sources": [_ANNOTATION["name"]], "trusted_inventory": True}
+        mismatch = dict(status="mismatch", matched=641, matchedPaths=644, total=644, timeMismatchVideos=3,
+                        unreadableVideos=0, detail="3 项视频时间范围与标注不符。")
+        self.check_media.side_effect = lambda *a: (contract, {video["id"]: dict(mismatch)})
+        observed = []
+
+        def prepare(_, manifest, *args, **kwargs):
+            if not manifest:
+                return [], []
+            from resource_discovery import published_media_time_policy
+            resource, = manifest
+            policy = published_media_time_policy(resource, kwargs["media_contract"])
+            observed.append(policy)
+            check = dict(mismatch)
+            if policy == "clip-at-video-end":
+                check.update(status="verified", matched=644, timeMismatchVideos=0, clampedVideos=3,
+                             timePolicy=policy, cutoffLimits={"star/VUOQF.mp4": 31.7667, "b.mp4": 3, "c.mp4": 4})
+            return [dict(id=resource["id"], kind="video", path="/assets/videos", shape="directory", mediaCheck=check,
+                         revision=resource["revision"], reusedFiles=5, downloadedFiles=0)], []
+
+        self.download.side_effect = prepare
+        self.workspace._work(self.task_id, self.stop, self.settings)
+        self.assertEqual(observed, ["strict"])
+        self.assertEqual(self.guided["verifiedAnnotationInputs"], {annotation["id"]: _ANNOTATION["name"]})
+        self.assertEqual([r["kind"] for r in self.guided["missingResources"]], ["video"])
+        self.catalog.assert_not_called()
+        self.plan.assert_not_called()
+        self.assertEqual(self.guided["stage"], "data_error")
+        self.launch.assert_not_called()
+        return contract, observed
+
+    def test_preview_legacy_annotation_and_explicit_end_decision(self):
+        contract, observed = self._preview_failure(legacy=True)
+        option = server._media_end_option(self.task)
+        self.workspace.decide(self.task_id, {"option": option["id"]})
+        with self.assertRaises(server.InputError):
+            self.workspace.decide(self.task_id, {"option": option["id"]})
+        self.workspace._work(self.task_id, self.stop, self.workspace.run_configs.pop(self.task_id))
+        self.assertEqual(observed, ["strict", "clip-at-video-end"])
+        self.assertEqual(self.guided["missingResources"], [])
+        self.assertTrue(self.guided["regenerateForInputs"])
+        self.assertEqual(self.guided["automaticResources"][0]["clampedVideos"], 3)
+        self.launch.assert_not_called()
+        from guided_runner import _prepared_media_timing
+        timings = _prepared_media_timing(self.workspace.run_configs[self.task_id]["preparedResources"])
+        self.assertEqual(timings["ovo_bench_src_videos"]["availableUntilSeconds"]["star/VUOQF.mp4"], 31.7667)
+        self.assertNotIn("cutoffLimits", contract)
+
+    def test_preview_regular_retry_retains_strict_rule(self):
+        _, observed = self._preview_failure()
+        self.workspace.decide(self.task_id, {"option": "revise"})
+        self.workspace._work(self.task_id, self.stop, self.workspace.run_configs.pop(self.task_id))
+        self.assertEqual(observed, ["strict", "strict"])
+        self.launch.assert_not_called()
+
+    def test_generic_annotation_with_selected_video_and_no_remote_catalog(self):
+        self.workspace.default_ai_service_id = ""
+        self.workspace.workflow_inputs = {}
+        self.guided.update(workflowVersion=1, baselineReproduction={"status": "skipped"},
+                           datasets=[dict(name="records.csv", source="/input/records.csv"),
+                                     dict(name="videos", source="/input/videos")])
+        message = json.dumps({"requirements": [{"role": "annotations", "alias": "records.csv"},
+                                               {"role": "video", "alias": "videos"}]})
+        server._capture_input_requirements(self.guided, message, "freeze")
+        ann, vid = server._active_input_requirements(self.guided)
+        contract = dict(references=[_MEDIA], complete=True, trusted_sources=[], trusted_inventory=False,
+                        inventory_digest="b" * 64, parsed_sources=["records.csv"])
+        self.prepare_annotations.return_value = (self.guided["datasets"], [])
+        review_key = "c" * 64
+        def check(settings, *args):
+            receipt = dict(status="mismatch", detail="截止时间越界", matched=0, matchedPaths=1, total=1, shape="directory",
+                           timeMismatchVideos=1, unreadableVideos=0, selectedInput=True, timingReviewKey=review_key)
+            if settings.get("mediaEndKey") == review_key:
+                receipt.update(status="verified", timePolicy="clip-at-video-end", clampedVideos=1, matched=1,
+                               path="/input/videos", cutoffLimits={"split/clip.mp4": 2.5}, timeMismatchVideos=0)
+            return contract, {vid["id"]: receipt}
+        self.check_media.side_effect = check
+        self.workspace._work(self.task_id, self.stop, self.settings)
+        self.assertEqual(self.guided["verifiedAnnotationInputs"], {ann["id"]: "records.csv"})
+        choice = server._media_end_option(self.task)
+        self.assertIsNotNone(choice)
+        self.workspace.decide(self.task_id, {"option": choice["id"]})
+        self.workspace._work(self.task_id, self.stop, self.workspace.run_configs.pop(self.task_id))
+        self.assertEqual(self.guided["missingResources"], [])
+        self.assertEqual(self.guided["automaticResources"][0]["clampedVideos"], 1)
+        self.assertTrue(self.guided["regenerateForInputs"])
+        config = self.workspace.run_configs[self.task_id]
+        from guided_runner import _prepared_media_timing, execution_resource_inputs
+        self.assertEqual(execution_resource_inputs(config["preparedDatasets"], config["preparedResources"])[0], [])
+        self.assertEqual(_prepared_media_timing(config["preparedResources"])["videos"]["availableUntilSeconds"],
+                         {"split/clip.mp4": 2.5})
+        self.catalog.assert_not_called()
+        self.plan.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_preview_refuses_stale_or_unverifiable_decision(self):
+        contract, _ = self._preview_failure(legacy=True)
+        choice = server._media_end_option(self.task)
+        intent = server._active_input_requirements(self.guided)
+        self.assertFalse(server._verified_annotation_inputs(self.guided, intent, dict(contract, trusted_inventory=False)))
+        self.assertFalse(server._verified_annotation_inputs(self.guided, intent, dict(contract, trusted_sources=["other.json"])))
+        self.assertFalse(server._verified_annotation_inputs(dict(self.guided, inputRepairReason=""), intent, contract))
+        check, = self.guided["mediaVerification"]
+        with patch.dict(check, uncoveredStarts=1):
+            self.assertIsNone(server._media_end_option(self.task))
+        with patch.dict(check, unreadableVideos=1):
+            self.assertIsNone(server._media_end_option(self.task))
+        with patch.dict(self.guided["resourcePlan"]["manifest"][0], revision="a" * 40):
+            self.assertIsNone(server._media_end_option(self.task))
+        self.guided["selectedDirectionId"] = "other"
+        with self.assertRaises(server.InputError):
+            self.workspace.decide(self.task_id, {"option": choice["id"]})
+
     def test_published_ovo_media_is_pinned_and_failed_time_check_keeps_route_unbound(self):
         intent = self.select_route()
         contract = {"references": [_MEDIA], "complete": True, "notes": [], "trusted_sources": [_ANNOTATION["name"]],

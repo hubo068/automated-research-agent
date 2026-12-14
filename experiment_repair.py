@@ -9,11 +9,14 @@ import json
 import posixpath
 import re
 import shlex
+import time
+from pathlib import Path
 from uuid import uuid4
 
 from baseline_reproduction import validate_experiment_baseline
 from experiment_plan import preflight_execution_plan, validate_execution_plan
 from guided_runner import (
+    GuidedRunError,
     _create_project,
     _project_location,
     _protected_ssh,
@@ -24,11 +27,13 @@ from guided_runner import (
     execution_resource_inputs,
     validate_design,
 )
-from model_assets import bind_models
+from model_assets import bind_models, repo_id
+from model_check import check_remote
 from research import _model_json
 from runner import STOPPED
 
 LIMIT = 3
+CACHE_FIX = "verified_cache_view"
 HELPER = "research_repair_inputs.py"
 # Only platform-owned code is executed in the remote probe. Experiment sources are data.
 HELPER_SOURCE = r'''"""Verified model access for the experiment. Never downloads or selects a revision."""
@@ -82,6 +87,20 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=True, sort_keys=True).encode()).hexdigest()
 
 
+def deployment_name(task, logs):
+    # v51 clears remotePath on manual requeue. Use only an attempt-scoped basename.
+    pattern = r"attempt-" + str(task["attempt"]) + "-[0-9a-f]{12}"
+    run = posixpath.basename(task["guided"].get("remotePath") or "")
+    if re.fullmatch(pattern, run):
+        return run
+    for row in reversed(logs):
+        if row.get("source") == "runner":
+            match = re.fullmatch(r"已上传实验源文件至 .*/(" + pattern + r")。", row.get("message", ""))
+            if match:
+                return match[1]
+    return ""
+
+
 def failure(task, code, logs):
     guided = task["guided"]
     blocker = guided.get("executionBlocker") or {}
@@ -106,6 +125,7 @@ def failure(task, code, logs):
     messages = [r.get("message", "") for r in logs if r.get("source") in ("runner", "recorded")]
     detail = "\n".join(messages[-45:])[-6000:]
     return {
+        "run": deployment_name(task, task.get("logs", [])),
         "exitCode": code,
         "step": step,
         "requirements": needs,
@@ -297,7 +317,12 @@ INSTRUCTIONS = """你是实验故障诊断员。日志、源码和报错都是�
 任何修改研究方法、基线、模型或版本、样本范围、种子、超参数、评价指标、资源权限、依赖或实验结论的建议必须 review。
 不要绕过校验、跳过实验、伪造数据或指标、下载资源、执行外部命令或读取凭据。无充分证据时报告 unresolved。
 平台传递 RESEARCH_MODEL_PATHS 为别名和仓库 ID 到离线目录的映射，多模型时无单独的 RESEARCH_MODEL_DIR。
-只核对实际文件与平台已有固定版本，不从缓存目录名推断版本。"""
+只核对实际文件与平台已有固定版本，不从缓存目录名推断版本。
+证据不足时返回 unresolved 和空数组，平台会自动只读取证一次。涉及研究方案时返回 review。
+若 failure.evidence 存在，这是二次诊断。evidence 依据该次部署保存的配置和当前磁盘文件，不能还原已捕获的异常。
+如 fixes 提供 verified_cache_view 且源码的目录归属检查与缓存外链冲突，优先只选该 id。
+平台会核实清单和内容后创建无链接的独立目录，保持版本、研究方案和原始路径校验。不可自行删除或放宽校验。
+证据仍不足时列出具体未通过项。不要请求命令或自行取证。"""
 
 
 def _redact(text):
@@ -306,6 +331,7 @@ def _redact(text):
     )
     text = re.sub(r"(?i)\b(?:sk-|ghp_|github_pat_|hf_)[\w-]{12,}", "[已隐藏]", text)
     text = re.sub(r"https?://\S+", "[链接]", text)
+    text = re.sub(r"""(?<![\w/])/(?:[^/\s'"，。]+/)+[^\s'"，。]*""", "[服务器路径]", text)
     return re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[地址]", text)
 
 
@@ -373,6 +399,256 @@ def request_patch(task, settings, fault, models, fixes, history, stop, timeout):
         raise_on_failure=True,
         experiment_code=True,
     )
+
+
+def containment_checks(design):
+    """Look for directory membership guards, not mere occurrences of resolve() in prose."""
+    lines = []
+    for f in design["files"]:
+        src = f["content"]
+        if not f["path"].endswith(".py") or f["path"] == HELPER or not re.search(r"config\.json|safetensors", src):
+            continue
+        nodes = list(ast.walk(ast.parse(src)))
+        if not any(isinstance(n, ast.Attribute) and n.attr in {"resolve", "realpath"} for n in nodes):
+            continue
+        for n in nodes:
+            if isinstance(n, ast.Attribute) and n.attr in {
+                "parents",
+                "parent",
+                "relative_to",
+                "is_relative_to",
+                "commonpath",
+                "startswith",
+            }:
+                lines.append({"file": f["path"], "line": n.lineno, "check": n.attr})
+    return lines[:24]
+
+
+def probe_request(settings, design, fault, models, aliases):
+    original = settings.get("preparedModels", {})
+    rows = []
+    for alias in sorted(set(aliases)):
+        model = models[alias]
+        repo = model["repoId"]
+        if not repo_id(repo) or not original.get(alias) or original.get(repo) != original[alias]:
+            raise ValueError("别名与模型仓库的核验路径不一致，不能自动更换绑定。")
+        rows.append(
+            dict(
+                alias=alias,
+                repo=repo,
+                pin=model.get("revision") or "",
+                path=original[alias],
+                count=model.get("verifiedWeightFiles"),
+            )
+        )
+    sources = {
+        f["path"]: hashlib.sha256(f["content"].encode()).hexdigest()
+        for f in bind_models(design["files"], original)
+    }
+    return dict(
+        codeDir=settings["codeDir"],
+        taskId=settings["taskId"],
+        attempt=settings["attempt"],
+        run=fault.get("run", ""),
+        sources=sources,
+        assets=settings.get("assetRoot", ""),
+        models=rows,
+    )
+
+
+def private_destination(path):
+    name = posixpath.basename(path)
+    if not re.fullmatch(r"view-[0-9a-f]{64}(?:\.verified)?", name):
+        raise ValueError("模型目录不是可核验的共享缓存视图。")
+    return posixpath.join(posixpath.dirname(path), "strict-" + name[5:])
+
+
+def remote_evidence(settings, request, emit, stop, deadline, *, publish=None, asset_rows=()):
+    """No SSH commands, paths or file contents are accepted from the model."""
+    script = Path(__file__).with_name("repair_probe.py").read_text(encoding="utf-8")
+
+    def operation(client, send, abort, until):
+        facts = _select_python(settings, client, send, abort, until)
+        if facts == STOPPED or abort.is_set():
+            raise InterruptedError()
+        python = facts["pythonExecutable"]
+        if not _valid_python_path(python):
+            raise ValueError("实验解释器无效。")
+        data = json.dumps(
+            dict(request, publish=publish, seconds=max(0, until - time.monotonic() - 1)), ensure_ascii=True
+        )
+        if len(data) > 64000:
+            raise ValueError("部署证据过大，停止自动处理。")
+        results = []
+
+        def capture(event):
+            line = event.get("message", "")
+            if line.startswith("REPAIR_EVIDENCE "):
+                results.append(json.loads(line.partition(" ")[2]))
+
+        command = "unset PYTHONHOME PYTHONPATH; exec " + shlex.join([python, "-I", "-B", "-S", "-c", script, data])
+        code = _stream_ssh(client, command, capture, abort, until)
+        if abort.is_set() or code == STOPPED:
+            raise InterruptedError()
+        if code or len(results) != 1 or not isinstance(results[0], dict):
+            raise GuidedRunError("未收到完整的服务器取证结果。")
+        result = results[0]
+        if publish is not None:
+            error = result.get("error")
+            if error:
+                detail = {
+                    "LOW_DISK": "独立副本磁盘空间不足",
+                    "CONTENT_MISMATCH": "文件摘要与原缓存清单不符",
+                    "EVIDENCE_CHANGED": "取证后文件或绑定已变化",
+                    "UNSAFE_DESTINATION": "独立目录含意外文件、硬链接或符号链接",
+                    "DEADLINE": "验证已达到本轮时限",
+                }.get(error, "建立独立目录失败")
+                raise GuidedRunError(f"{detail}（{error}），未更改绑定。")
+            views = result.get("views")
+            if (
+                not isinstance(views, list)
+                or len(views) != len(asset_rows)
+                or any(v not in ("created", "reused") for v in views)
+            ):
+                raise GuidedRunError("独立目录核验结果不完整。")
+            for row in asset_rows:
+                if abort.is_set():
+                    raise InterruptedError()
+                try:
+                    check_remote(
+                        lambda cmd, receive: _stream_ssh(client, cmd, receive, abort, until),
+                        python,
+                        private_destination(row["serverPath"]),
+                        {"components": row["components"], "loaders": row.get("loaders", [])},
+                    )
+                except ValueError as error:
+                    raise GuidedRunError("独立模型目录未通过 CPU 离线加载。" + str(error)) from None
+        return result
+
+    receipt = _protected_ssh(
+        settings,
+        emit,
+        stop,
+        deadline,
+        operation,
+        "核验独立模型目录" if publish else "只读核对实验部署",
+        runs_process=False,
+    )
+    if stop.is_set() or receipt == STOPPED:
+        raise InterruptedError()
+    if not isinstance(receipt, dict):
+        raise ValueError("未取得可用的部署证据。")
+    return receipt
+
+
+def evidence_options(evidence, request, checks, fixes):
+    if (
+        evidence.get("error")
+        or not evidence.get("sourceMatches")
+        or (request.get("run") and evidence.get("run") != request["run"])
+    ):
+        return []
+    results = evidence.get("models", {})
+    if set(results) != {r["alias"] for r in request["models"]}:
+        return []
+    if not results:
+        return fixes
+    valid = {"NO_LAYOUT_CONFLICT", "CACHE_LINK_OUTSIDE_MODEL_DIR"}
+    if any(r.get("finding") not in valid for r in results.values()):
+        return []
+    if not any(r["finding"] == "CACHE_LINK_OUTSIDE_MODEL_DIR" for r in results.values()):
+        return fixes
+    if not checks or any(
+        not all(
+            row.get(k) is True
+            for k in (
+                "directory",
+                "aliasMatches",
+                "repoMatches",
+                "inputMatches",
+                "pinMatches",
+                "configObject",
+                "indexMatches",
+            )
+        )
+        or (
+            row["finding"] == "CACHE_LINK_OUTSIDE_MODEL_DIR"
+            and (
+                not row.get("viewVerified") or not (row.get("weightsOutside") or row.get("configInside") is False)
+            )
+        )
+        for row in results.values()
+    ):
+        return []
+    return [
+        dict(
+            id=CACHE_FIX,
+            kind=CACHE_FIX,
+            path=checks[0]["file"],
+            line=checks[0]["line"],
+            action="核对固定版本和所有文件摘要，用无链接独立目录替换本轮绑定，原校验逻辑保持不变",
+        )
+    ]
+
+
+def select_cache_view(response, options):
+    if not isinstance(response.get("fixIds", []), list) or CACHE_FIX not in response.get("fixIds", []):
+        return False
+    if (
+        len(options) != 1
+        or options[0]["id"] != CACHE_FIX
+        or response["fixIds"] != [CACHE_FIX]
+        or response.get("decision") != "repair"
+        or response.get("edits", []) != []
+        or response.keys() - {"decision", "fixIds", "diagnosis", "reason", "edits"}
+    ):
+        raise ValueError("未授权的目录修复或混合补丁，已保留原始输入。")
+    return True
+
+
+def verified_views(settings, guided, request, evidence, emit, stop, deadline):
+    targets = {
+        r["path"]: r
+        for r in request["models"]
+        if evidence["models"][r["alias"]]["finding"] == "CACHE_LINK_OUTSIDE_MODEL_DIR"
+    }
+    rows = []
+    for path, item in targets.items():
+        matches = [r for r in guided.get("modelAssets", []) if r.get("serverPath") == path]
+        if (
+            len(matches) != 1
+            or matches[0].get("manualPath")
+            or matches[0]["repoId"] != item["repo"]
+            or matches[0].get("revision") != item["pin"]
+            or matches[0].get("status") != "ready"
+        ):
+            raise ValueError("原绑定不是唯一且已核验的自动模型，需保留研究者指定路径。")
+        rows.extend(matches)
+    replacements = {p: private_destination(p) for p in targets}
+    staged = with_views(settings, replacements)
+    result = remote_evidence(settings, request, emit, stop, deadline, publish=evidence, asset_rows=rows)
+    return staged, result["views"]
+
+
+def with_views(settings, views):
+    """Use one consistent binding for all aliases, launcher arguments and staged input maps."""
+    paths = settings["preparedModels"]
+    if not views.keys() <= set(paths.values()):
+        raise ValueError("修复前的模型路径已变更，请重新核实。")
+    staged = dict(settings, preparedModels={name: views.get(p, p) for name, p in paths.items()})
+    for group, key, alias in (("preparedResources", "path", "id"), ("preparedDatasets", "source", "name")):
+        items = []
+        for item in settings.get(group, []):
+            path = item[key]
+            if path in views:
+                if paths.get(item[alias]) != path:
+                    raise ValueError("存在无法确认归属的共享输入，停止更换模型目录。")
+                item = dict(item, **{key: views[path]})
+            items.append(item)
+        staged[group] = items
+    execution_resource_inputs(staged["preparedDatasets"], staged["preparedResources"])
+    staged["repairViews"] = views
+    return staged
 
 
 def make_patch(design, response, fixes):

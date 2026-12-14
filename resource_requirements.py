@@ -83,9 +83,15 @@ def _structured_row(item, route=None):
     detail = _text(item.get("detail"))
     if not (label or detail):
         return None
-    role = supplied_role.casefold() if supplied_role.casefold() in RESOURCE_ROLES else "unknown"
-    return _requirement(role, label, detail, route, alias=alias,
-                        stage=stage if isinstance(stage, str) and stage in _STAGES else "")
+    role = supplied_role.casefold()
+    annotation = role in {"annotation", "annotations"}
+    if annotation:
+        role = "data"
+    row = _requirement(role if role in RESOURCE_ROLES else "unknown", label, detail, route, alias=alias,
+                       stage=stage if isinstance(stage, str) and stage in _STAGES else "")
+    if annotation:
+        row["annotation"] = True
+    return row
 
 
 def _structured_requirements(message):

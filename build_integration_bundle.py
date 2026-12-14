@@ -16,11 +16,11 @@ PAYLOAD = (
     "connections.py", "dataset_inspection.py",
     "dataset_transfer.py", "evaluation.py", "experiment_plan.py",
     "experiment_workflow.py", "github_client.py", "github_datasets.py", "gpu_resources.py",
-    "experiment_repair.py", "guided_research.py", "guided_runner.py", "integration_control.py", "journal.py", "media_annotations.py",
+    "experiment_repair.py", "repair_probe.py", "guided_research.py", "guided_runner.py", "integration_control.py", "journal.py", "media_annotations.py",
     "media_validation.py", "model_reuse.py", "model_assets.py", "model_check.py", "model_hub.py", "model_transfer.py", "asset_catalog.py", "paper_reproduction.py", "reproduction_evidence.py", "reproduction_execution.py", "research.py",
     "remote_assets.py", "remote_conda.py", "research_logs.py", "researchers.py", "resource_archives.py",
     "resource_cache.py", "resource_discovery.py", "resource_requirements.py", "runner.py", "server.py", "submission.py", "windows_credentials.py",
-    "VERSION", "CHANGELOG.json", "README.md", "requirements-ssh.txt", "requirements-submission.txt",
+    "VERSION", "CHANGELOG.json", "README.md", "PROJECT.md", "requirements-ssh.txt", "requirements-submission.txt",
     "public/app.js", "public/index.html", "public/style.css",
 )
 PACKAGE_FILES = ("integration_installer.py", "update-integration.cmd", "一键更新联调版.cmd", "启动联调版.cmd", "联调部署说明.txt")

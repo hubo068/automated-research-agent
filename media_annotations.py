@@ -245,6 +245,9 @@ class _References:
         if starts:
             current = row["start_seconds"]
             row["start_seconds"] = min(starts) if current is None else min(current, *starts)
+            latest = max(current or 0, row.get("latest_start_seconds", 0), *starts)
+            if latest > row["start_seconds"]:
+                row["latest_start_seconds"] = latest
 
     def scan(self, document, metadata, trusted_units, checkpoint):
         pending = deque([(document, metadata, None, 0, True)])
@@ -360,6 +363,8 @@ def extract_media_requirements(sftp, datasets, *, stop, deadline, trusted_units=
     trusted_units = trusted_units or {}
     trusted_sources = set()
     trusted_inventory = True
+    parsed_sources = set()
+    inputs = []
 
     def checkpoint():
         _check(sftp, stop, deadline)
@@ -387,11 +392,13 @@ def extract_media_requirements(sftp, datasets, *, stop, deadline, trusted_units=
             if fmt not in _ANNOTATION_FORMATS:
                 continue
             documents = _json_records(data.decode("utf-8-sig"), fmt)
+            digest = hashlib.sha256(data).hexdigest()
+            inputs.append((path, label, digest))
             source = trusted_units.get(label, {})
             units = {}
             trusted_file = False
             if isinstance(source, dict) and isinstance(source.get("units"), dict):
-                if hashlib.sha256(data).hexdigest() == source.get("sha256"):
+                if digest == source.get("sha256"):
                     trusted_file = True
                     units = source["units"]
                     trusted_sources.add(label)
@@ -409,8 +416,11 @@ def extract_media_requirements(sftp, datasets, *, stop, deadline, trusted_units=
                     if dataset_root == root and is_within_remote_root(directory, path):
                         inherited.update(properties)
                 references.scan(document, inherited, units, checkpoint)
-            if references.video_rows != previous_video_rows and not trusted_file:
-                trusted_inventory = False
+            if references.video_rows != previous_video_rows:
+                if root is None:
+                    parsed_sources.add(label)
+                if not trusted_file:
+                    trusted_inventory = False
         except (InterruptedError, TimeoutError):
             raise
         except (OSError, ValueError, RecursionError, csv.Error):
@@ -424,4 +434,6 @@ def extract_media_requirements(sftp, datasets, *, stop, deadline, trusted_units=
         "notes": sorted(references.notes),
         "trusted_sources": sorted(trusted_sources),
         "trusted_inventory": complete and trusted_inventory,
+        "parsed_sources": sorted(parsed_sources) if complete else [],
+        "inventory_digest": hashlib.sha256(json.dumps(sorted(inputs)).encode()).hexdigest() if complete else "",
     }

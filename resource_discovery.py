@@ -63,14 +63,18 @@ def _published_ovo_media():
             "archive": "tar", "files": files, "evidence": "OVO-Bench 发布方文档及固定版本文件清单"}
 
 
+def is_pinned_ovo_media(resource):
+    official = _published_ovo_media()
+    fields = ("provider", "repoId", "revision", "entry", "archive", "files")
+    return all(resource.get(field) == official[field] for field in fields)
+
+
 def published_media_time_policy(resource, contract):
     """Check the source identity before granting a route's published EOF behavior."""
     if (resource.get("timePolicy") != "clip-at-video-end"
             or not contract.get("trusted_inventory") or not contract.get("trusted_sources")):
         return "strict"
-    official = _published_ovo_media()
-    fields = ("provider", "repoId", "revision", "entry", "archive", "files")
-    if all(resource.get(field) == official[field] for field in fields):
+    if is_pinned_ovo_media(resource):
         # The pinned OVO preparation script limits clips to the video duration.
         # OASIS's published evaluation metadata and runner also handle EOF.
         return "clip-at-video-end"
@@ -312,13 +316,13 @@ def discover_catalog(datasets, evidence, stop, *, deadline, read=read_public_res
     return entries, [_candidate_summary(entry) for entry in entries], warnings
 
 
-def resolve_route_media(intent, contract, catalog):
+def resolve_route_media(intent, contract, catalog, *, confirmed_end=False):
     """Choose only a single published source tied to the selected annotations."""
     if contract.get("trusted_sources"):
         if not contract.get("trusted_inventory"):
             return None, "已准备的标注包含不同来源的视频引用，单个原始视频发布版本无法对应整份清单。"
         selected = _published_ovo_media()
-        if re.search(r"(?<![A-Za-z0-9])OASIS(?![A-Za-z0-9])", intent.get("routeLabel", ""), re.I):
+        if confirmed_end or re.search(r"(?<![A-Za-z0-9])OASIS(?![A-Za-z0-9])", intent.get("routeLabel", ""), re.I):
             selected["timePolicy"] = "clip-at-video-end"
     else:
         references = contract["references"]

@@ -204,7 +204,11 @@ class ExperimentRepairTests(unittest.TestCase):
 
     def launch(self, client, command, emit, abort, until):
         candidates = self.sftp.path("/experiments").glob("r-*/attempt-*/.research-config.json")
-        config = next(path for path in candidates if path not in self.runs)
+        config = next(
+            path
+            for path in candidates
+            if path not in self.runs and path.parent.name != getattr(self, "failed_run", None)
+        )
         self.runs.append(config)
         doc = json.loads(config.read_text(encoding="utf8"))
         env = doc["runEnvironment"]
@@ -548,13 +552,17 @@ class ExperimentRepairTests(unittest.TestCase):
     def test_duplicate_and_fourth_round_blocked(self):
         fault = repair.failure(self.task, 69, [])
         settings = self.settings
-        with patch.object(
-            repair, "request_patch", return_value={"decision": "unresolved", "diagnosis": "检查版本"}
-        ) as llm:
+        with (
+            patch.object(
+                repair, "request_patch", return_value={"decision": "unresolved", "diagnosis": "检查版本"}
+            ) as llm,
+            patch.object(repair, "remote_evidence", return_value={"sourceMatches": True, "models": {}}) as probe,
+        ):
             for detail in ("a", "a", "b", "c", "d"):
                 record = dict(fault, blocker=detail, requirements=[])
                 self.ws._repair_experiment(self.id, settings, threading.Event(), record, time.monotonic() + 60)
-            self.assertEqual(llm.call_count, 3)
+            self.assertEqual(llm.call_count, 6)
+            self.assertEqual(probe.call_count, 3)
         self.assertEqual(len(self.guided["experimentRepair"]["history"]), 3)
         self.assertIn("上限", self.guided["experimentRepair"]["message"])
 

@@ -62,6 +62,16 @@ class ResearchLogs:
         with self._connect() as db:
             db.execute("DELETE FROM research_log WHERE task_id = ?", (task_id,))
 
+    def last_deployment(self, task_id, attempt):
+        """A v51 review can outlive the recent log preview."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT source, message FROM research_log WHERE task_id = ? AND source = 'runner' "
+                "AND message LIKE ? ORDER BY sequence DESC LIMIT 1",
+                (task_id, f"已上传实验源文件至 %/attempt-{attempt}-____________。"),
+            ).fetchone()
+            return [dict(row)] if row else []
+
     def page(self, task_id, before, limit):
         if before is not None and (not before.isascii() or not before.isdecimal() or len(before) > 19):
             raise ValueError("无效的日志位置。")

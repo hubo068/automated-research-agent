@@ -58,7 +58,8 @@ from reproduction_evidence import analyse_materials, collect_materials
 from reproduction_execution import execute_trials, prepare_inputs, repository_paths, validate_adapter
 from research import ModelDeadlineError, ModelRequestError, generate_draft, generate_plan, summarize_task, uses_high_reasoning
 from research_logs import RECENT_LOGS, ResearchLogs
-from resource_discovery import RESOURCE_PHASE, blocked_resource_kinds, discover_catalog, resolve_requirements, resolve_route_media
+from resource_discovery import (RESOURCE_PHASE, blocked_resource_kinds, discover_catalog, is_pinned_ovo_media,
+                                resolve_requirements, resolve_route_media)
 from resource_requirements import RESOURCE_BLOCKER_LIMIT, parse_resource_blocker
 from researchers import AUTHOR_PROFILE_FIELDS, author_profile, author_selection, new_researcher
 from runner import STOPPED, run_experiment
@@ -527,6 +528,65 @@ def _missing_media(intent, detail, *, status="视频待核验"):
             "routeId": intent.get("routeId", ""), "status": status}
 
 
+def _verified_annotation_inputs(guided, intents, contract):
+    """Reuse only exact, selected aliases that contributed to a complete timing inventory."""
+    if not contract or not contract.get("complete"):
+        return {}
+    verified = set(contract.get("parsed_sources", ())) if contract.get("inventory_digest") else set()
+    if contract.get("trusted_inventory"):
+        verified.update(contract.get("trusted_sources", ()))
+    verified.intersection_update(r["name"] for r in _experiment_datasets(guided))
+    # The first preview persisted "annotation" as "unknown". Require the original
+    # structured report as evidence before interpreting such a stored requirement.
+    report = guided.get("inputRepairReason") or (guided.get("executionBlocker") or {}).get("message", "")
+    keys = ("alias", "label", "detail", "stage", "routeId")
+    annotations = [r for r in parse_resource_blocker(report)["requirements"] if r.get("annotation")]
+    return {r["id"]: r["alias"] for r in intents if r.get("alias") in verified and (
+        r.get("annotation") or (r["role"] == "unknown" and any(
+            all(r.get(k) == a.get(k) for k in keys) for a in annotations)))}
+
+
+def _media_end_scope(task, intent):
+    guided = task["guided"]
+    return _workflow_design_identity([task["id"], guided.get("selectedDirectionId"), guided.get("target"),
+                                      _experiment_datasets(guided), guided.get("evaluationRoute"), intent["id"],
+                                      (task.get("profile") or {}).get("protocol"), guided.get("notes")])
+
+
+def _media_end_option(task):
+    """Offer an explicit, scoped choice on a failed pinned source. Never authorize from a diagnostic alone."""
+    g = task.get("guided") or {}
+    if (task["status"] != "decision" or task.get("archivedAt") or g.get("stage") != "data_error"
+            or g.get("workflowVersion") != 1 or g.get("evaluationRoute") or (g.get("inputRequirements") or {}).get("routes")):
+        return None
+    videos = [r for r in _active_input_requirements(g) if r["role"] == "video"]
+    if len(videos) != 1:
+        return None
+    intent = videos[0]
+    checks = [r for r in g.get("mediaVerification", []) if r.get("requirementId") == intent["id"]]
+    sources = [r for r in (g.get("resourcePlan") or {}).get("manifest", []) if r.get("requirementId") == intent["id"]]
+    if len(checks) != 1:
+        return None
+    check = checks[0]
+    # Older preview probes did not return an input fingerprint. In that case only
+    # the original pinned release can be identified and re-verified separately.
+    if not check.get("timingReviewKey") and (
+            len(sources) != 1 or not is_pinned_ovo_media(sources[0])
+            or any(r["name"].casefold() == intent.get("alias", "").casefold() for r in _experiment_datasets(g))):
+        return None
+    n = check.get("timeMismatchVideos", 0)
+    if (check.get("status") != "mismatch" or check.get("unreadableVideos") != 0 or check.get("uncoveredStarts")
+            or type(n) is not int or n <= 0 or check.get("matchedPaths") != check.get("total")
+            or type(check.get("matched")) is not int or check["matched"] + n != check.get("total")
+            or check.get("timePolicy") == "clip-at-video-end"):
+        return None
+    scope = _media_end_scope(task, intent)
+    token = _workflow_design_identity([scope, task["attempt"], check, [r.get("revision") for r in sources]])
+    return {"id": "media-end-" + token[:20], "label": "按实际片尾复核并送审",
+            "description": f"本任务有 {n} 项时间不符。仅对截止时间超过片尾的条目取较早时间。"
+                           "保留原标注和全部样本，基线和候选使用相同截止时间。复核后更新代码，确认后才运行。"}
+
+
 def _local_media_binding(intent, check, contract, failed_step):
     alias = intent.get("alias") or intent["id"]
     revision = hashlib.sha256(json.dumps(contract["references"], sort_keys=True).encode()).hexdigest()
@@ -751,7 +811,7 @@ class Workspace:
                 self._recover_execution_blocker(task)
                 guided = task.get("guided") or {}
                 repairs = guided.get("experimentRepair") or {}
-                if repairs.get("status") in {"diagnosing", "checking", "running", "queued"}:
+                if repairs.get("status") in {"diagnosing", "collecting", "rediagnosing", "checking", "running", "queued"}:
                     repairs.update(status="paused", message="工作台已重启，自动修复暂停。请核对上次记录后继续。")
                 discovery = guided.get("literatureDiscovery") or {}
                 if discovery.get("status") == "searching":
@@ -1141,6 +1201,13 @@ class Workspace:
                     detail["guided"]["resumeStage"] = None if lifecycle["archivedAt"] else guided_resume_stage(task)
                     detail["guided"]["canEditDatasetSources"] = self._can_edit_dataset_sources(task)
                     detail["guided"]["repairActions"] = self._repair_actions(task)
+                    if detail.get("decision") and (choice := _media_end_option(task)):
+                        detail["decision"]["question"] = ("视频路径均已匹配，但有标注时间超出视频可用范围。"
+                                                          "请根据研究协议选择截止规则，平台会重新核实标注和视频。")
+                        for option in detail["decision"]["options"]:
+                            if option["id"] == "revise":
+                                option.update(label="按原时间严格重试", description="要求视频完整覆盖标注时间。可先更换数据来源。")
+                        detail["decision"]["options"].insert(0, choice)
                     detail["guided"]["ignoredDatasetAliases"] = [row["name"] for row in task["guided"].get("datasets", [])
                                                                 if is_github_explanatory_media_source(row["source"])]
                     detail["guided"]["canRefreshDiskSpace"] = self._can_refresh_disk_space(task)
@@ -3029,18 +3096,25 @@ class Workspace:
         actions = []
         current = _workflow_design_identity(guided["design"])
         same_attempt = state.get("attempt") == task["attempt"]
+        history = state.get("history") or []
+        last = history[-1] if history else {}
+        # A v51 no-patch review can finish its existing round exactly once.
+        investigate = (same_attempt and state.get("status") == "review" and last.get("status") == "review"
+                       and last.get("base") == current and last.get("diagnosis") and not last.get("diff")
+                       and last.get("exitCode") == task.get("lastRunExitCode") and not last.get("evidenceRequested")
+                       and not guided.get("repairPending") and len(history) <= repair.LIMIT)
         if same_attempt and (guided.get("repairPending") or {}).get("base") == current:
             actions.extend(["approve", "reject"])
         elif (task["status"] == "decision" and guided.get("stage") == "finished"
               and (task.get("lastRunExitCode") or 0) > 0 and not _awaiting_evaluation_route(guided)
               and not any(m.get("attempt") == task["attempt"] for m in task["metrics"])
-              and (not same_attempt or (len(state.get("history", [])) < repair.LIMIT
+              and (investigate or not same_attempt or (len(history) < repair.LIMIT
                                         and state.get("status") not in {"review", "rejected"}))
               and not guided.get("regenerateForInputs") and not guided.get("regenerateForGpu")):
             fault = self._last_repair_failure(task)
             aliases = {row.get("alias") for row in fault["requirements"] if row.get("alias")}
             if repair.can_diagnose(fault, aliases):
-                actions.append("start")
+                actions.append("investigate" if investigate else "start")
         if (guided.get("repairOriginal") or {}).get("applied") == current:
             actions.append("rollback")
         if same_attempt and state.get("status") in {"review", "failed", "rejected"} and guided.get("stage") == "finished":
@@ -3063,12 +3137,16 @@ class Workspace:
             state = guided.setdefault("experimentRepair", {})
             if body.get("repairId", "") != state.get("id", "") or body.get("attempt") != task["attempt"]:
                 raise InputError("修复记录已更新，请刷新任务后重新核对。")
-            if action == "start":
+            if action in ("start", "investigate"):
                 self._check_guided_target(guided)
                 settings = self._task_settings(task)
                 if not all(settings.get(k) for k in (*AI_FIELDS, "apiKey")):
                     raise InputError("请先为任务选择已配置密钥的大模型服务。")
                 fault = self._last_repair_failure(task)
+                if not fault["run"]:
+                    fault["run"] = repair.deployment_name(task, self.history.last_deployment(task_id, task["attempt"]))
+                if action == "investigate":
+                    settings["resumeEvidence"] = True
                 if state.get("attempt") != task["attempt"]:
                     state.clear()
                 state.update(id=uuid4().hex, status="queued", attempt=task["attempt"],
@@ -3111,7 +3189,7 @@ class Workspace:
             return {"status": task["status"]}
 
     def _repair_experiment(self, task_id, settings, stop, fault, deadline):
-        """One bounded model call. Only platform-generated edits may advance without a review."""
+        """At most two diagnoses per round. Only verified platform actions may resume."""
         with self.lock:
             task = self._task(task_id)
             guided = task["guided"]
@@ -3131,16 +3209,27 @@ class Workspace:
                 state.update(status="review", message=message)
                 return None, message
             key = repair.fingerprint(fault, models, design)
-            if len(history) >= repair.LIMIT or any(h["key"] == key and h.get("status") not in ("failed", "paused") for h in history):
+            base = _workflow_design_identity(design)
+            resume = settings.pop("resumeEvidence", False)
+            if resume and (not history or history[-1].get("base") != base or history[-1].get("evidenceRequested")
+                           or history[-1].get("diff") or history[-1].get("status") != "review"
+                           or len(history) > repair.LIMIT):
+                message = "上次诊断或代码已变化，已暂停取证。"
+                state.update(status="review", message=message)
+                return None, message
+            if not resume and (len(history) >= repair.LIMIT or any(
+                    h["key"] == key and h.get("status") not in ("failed", "paused") for h in history)):
                 message = ("自动修复已达到 3 轮上限。" if len(history) >= repair.LIMIT else
                            "故障、代码和模型证据没有变化，停止重复尝试。") + "请研究者核对修复记录。"
                 state.update(status="review", message=message)
                 return None, message
-            base = _workflow_design_identity(design)
-            record = {"key": key, "round": len(history)+1, "model": settings["aiModel"],
-                      "step": fault["step"], "exitCode": fault["exitCode"], "startedAt": timestamp(),
-                      "base": base, "requirements": [r.get("alias") or r["role"] for r in fault["requirements"]]}
-            history.append(record)
+            if resume:
+                record = history[-1]
+            else:
+                record = {"key": key, "round": len(history)+1, "model": settings["aiModel"],
+                          "step": fault["step"], "exitCode": fault["exitCode"], "startedAt": timestamp(),
+                          "base": base, "requirements": [r.get("alias") or r["role"] for r in fault["requirements"]]}
+                history.append(record)
             snapshot = {"mode": task["mode"], "guided": {"design": design}}
 
         def update(status, message, **fields):
@@ -3151,45 +3240,92 @@ class Workspace:
                 self._record(task, f"[修复 {record['round']}/{repair.LIMIT}] {message}", source="runner", settings=settings)
                 self._save()
 
-        try:
-            update("diagnosing", f"正在使用 {settings['aiModel']} 核对报错、模型绑定与相关代码。")
+        def send(event):
+            self._events(task_id, event, settings)
+
+        def check_current():
             if stop.is_set():
                 raise InterruptedError()
-            remaining = deadline-time.monotonic()
-            if remaining <= 1:
-                raise ValueError("剩余实验预算不足，已保留代码。")
+            with self.lock:
+                if (time.monotonic() + 1 >= deadline or self.tasks.get(task_id) is not task
+                        or _workflow_design_identity(guided["design"]) != base
+                        or not self._guided_target_matches(guided, settings)):
+                    raise ValueError("任务目标、代码或预算已变化，已停止自动应用。")
+
+        def diagnose(context, options):
+            check_current()
+            answer = repair.request_patch(snapshot, settings, context, models, options, history[:-1], stop,
+                                          min(deadline-time.monotonic(), 240))
+            check_current()
+            self._reject_secrets(answer, settings)
+            if (not isinstance(answer, dict) or not isinstance(answer.get("diagnosis"), str)
+                    or not answer["diagnosis"].strip() or answer.get("decision") not in ("repair", "review", "unresolved")):
+                raise ValueError("模型没有给出可核对的诊断依据。")
+            return answer, answer["diagnosis"].strip()[:1200], str(answer.get("reason") or "").strip()[:900]
+
+        try:
+            check_current()
+            update("diagnosing", f"正在使用 {settings['aiModel']} 核对报错、模型绑定与相关代码。")
             fixes = repair.candidates(design, fault, models)
             safe_fault = self._nonsecret_value(fault, settings)
             self._reject_secrets([design["files"], models], settings)
-            aliases = [r["alias"] for r in fault["requirements"] if r.get("alias") in models]
-            if aliases:
+            aliases = sorted({r["alias"] for r in fault["requirements"] if r.get("alias") in models})
+            guards = repair.containment_checks(design)
+            managed = any("/.research-resource-cache/view-" in settings["preparedModels"][a] for a in aliases)
+            if aliases and not resume and not (managed and guards):
                 update("checking", "正在核对模型实际目录、配置和权重分片。")
-                observed = repair.smoke_test(settings, design, aliases,
-                                             lambda event: self._events(task_id, event, settings), stop,
-                                             min(deadline, time.monotonic()+120))
+                observed = repair.smoke_test(settings, design, aliases, send, stop, min(deadline, time.monotonic()+120))
                 for name, count in observed.items():
                     models[name]["verifiedWeightFiles"] = count
                 update("diagnosing", "实验服务器模型文件抽检通过，正在定位代码中的失败条件。", observed=observed)
-            remaining = deadline-time.monotonic()
-            if remaining <= 1 or stop.is_set():
-                if stop.is_set():
-                    raise InterruptedError()
-                raise ValueError("实验预算已用尽，保留原代码。")
-            response = repair.request_patch(snapshot, settings, safe_fault, models, fixes, history[:-1], stop,
-                                            min(remaining, 240))
-            if stop.is_set():
-                raise InterruptedError()
-            self._reject_secrets(response, settings)
-            if not isinstance(response, dict):
-                raise ValueError("没有收到有效的修复建议。")
-            diagnosis = str(response.get("diagnosis") or "").strip()[:1200]
-            reason = str(response.get("reason") or "").strip()[:900]
-            if not diagnosis:
-                raise ValueError("模型没有给出可核对的诊断依据。")
-            update("checking", "正在核对改动范围、文献基线和运行入口。", diagnosis=diagnosis, reason=reason)
+            if resume:
+                diagnosis, reason = record["diagnosis"], record.get("reason", "")
+                for name, count in record.get("observed", {}).items():
+                    if name in models:
+                        models[name]["verifiedWeightFiles"] = count
+            else:
+                response, diagnosis, reason = diagnose(safe_fault, fixes)
+                update("checking", "正在核对改动范围、文献基线和运行入口。", diagnosis=diagnosis, reason=reason)
+
+            if (resume or response["decision"] == "unresolved" or
+                    (not response.get("edits") and (not response.get("fixIds") or (managed and guards)))):
+                update("collecting", "正在只读核对失败部署的源码、启动配置和模型文件归属。",
+                       evidenceRequested=True, diagnosis=diagnosis, reason=reason)
+                request = repair.probe_request(settings, design, fault, models, aliases)
+                evidence = repair.remote_evidence(settings, request, send, stop, min(deadline, time.monotonic()+120))
+                check_current()
+                self._reject_secrets(evidence, settings)
+                fixes = repair.evidence_options(evidence, request, guards, fixes)
+                update("rediagnosing", f"只读取证完成，正在使用 {settings['aiModel']} 二次诊断。",
+                       evidence=evidence, guardLines=guards, secondModel=settings["aiModel"])
+                context = dict(safe_fault, evidence=evidence, guardLines=guards,
+                               firstDiagnosis=repair._redact(diagnosis), firstReason=repair._redact(reason))
+                response, diagnosis, reason = diagnose(context, fixes)
+                update("checking", "正在核对二次诊断与服务器证据。", secondDiagnosis=diagnosis, secondReason=reason)
+                if repair.select_cache_view(response, fixes):
+                    check_current()
+                    update("checking", "正在校验缓存清单与内容摘要，建立独立模型目录并执行 CPU 离线加载。")
+                    staged, views = repair.verified_views(settings, guided, request, evidence, send, stop, deadline)
+                    check_current()
+                    repair.check_patch(guided, design, staged)
+                    checks = repair.smoke_test(staged, design, aliases, send, stop, min(deadline, time.monotonic()+120))
+                    with self.lock:
+                        check_current()
+                        settings["repairViews"] = staged["repairViews"]
+                        guided.pop("executionBlocker", None)
+                        task["lastRunExitCode"] = None
+                        task.pop("gpuAllocation", None)
+                        update("running", "无链接目录已通过内容、模型加载和入口检查，沿用原代码和固定版本续跑。",
+                               checks=checks, checkedAt=timestamp(), cacheViews=views)
+                    return design, ""
+                if evidence.get("error") or any(v.get("finding") not in {"CACHE_LINK_OUTSIDE_MODEL_DIR", "NO_LAYOUT_CONFLICT"}
+                                                for v in evidence.get("models", {}).values()):
+                    message = "部署或模型证据未通过核验，未改变代码或输入。请查看取证结果。"
+                    update("review", message)
+                    return None, message
             candidate, automatic, diff = repair.make_patch(design, response, fixes)
             if not candidate:
-                message = "需要研究者核对，未修改代码。" + diagnosis[:180]
+                message = "二次诊断未得到可验证的修复方案。请查看取证结果与诊断依据。"
                 update("review", message)
                 return None, message
             self._reject_secrets(candidate, settings)
@@ -3519,6 +3655,9 @@ class Workspace:
             updated_guided = dict(guided, datasets=cleaned_rows(validate_datasets, datasets + additions))
             if replacements or additions:
                 updated_guided.pop("mediaVerification", None)
+                updated_guided.pop("verifiedAnnotationInputs", None)
+                updated_guided.pop("mediaEndScope", None)
+                updated_guided.pop("mediaEndKey", None)
             if regenerate:
                 updated_guided["regenerateForInputs"] = True
                 updated_guided.pop("codeGeneration", None)
@@ -3688,6 +3827,7 @@ class Workspace:
 
     def _queue_data_preparation(self, guided):
         guided.pop("mediaVerification", None)
+        guided.pop("verifiedAnnotationInputs", None)
         guided.update(stage="data", error="", dataPreparation={"status": "queued", "total": len(_experiment_datasets(guided))})
 
     def _queue_guided(self, task, phase):
@@ -3893,6 +4033,10 @@ class Workspace:
             notes = f"研究者确认的新方法调整意见：{instruction}\n{notes}"
         if guided.get("regenerateForInputs"):
             guidance = ["研究者已确认按当前授权输入重新生成代码。沿用已确认的研究协议、比较方法和评估标准。"]
+            if any(r.get("timePolicy") == "clip-at-video-end" for r in guided.get("automaticResources", [])):
+                guidance.append("本轮已启用片尾截止规则。使用 RESEARCH_MEDIA_TIMING_FILE 的逐视频上限，在时长检查前计算有效截止时间。"
+                                "保留原始标注和全部问题，基线与候选使用同一份冻结记录。缺少记录的输入保持严格校验。"
+                                "不得把时间不一致、解码错误或路径异常一律报告成缺文件，须给出相对路径、失败条件和异常类型。")
             execution_plan = guided.get("executionPlan") or {}
             if execution_plan.get("mode") == "staged":
                 guidance.append("保留已保存运行计划的 freeze、run、report 三阶段入口及参数映射。")
@@ -3944,7 +4088,11 @@ class Workspace:
         has_contract = bool(_active_input_requirements(guided, include_comparison=True))
         media_contract, media_checks = media if media is not None else (None, {})
         media_intents = [row for row in required_inputs if row["id"] in media_checks]
-        ordinary_inputs = [row for row in required_inputs if row["id"] not in media_checks]
+        annotations = _verified_annotation_inputs(guided, required_inputs, media_contract)
+        ordinary_inputs = [row for row in required_inputs if row["id"] not in media_checks and row["id"] not in annotations]
+        if annotations:
+            self._events(task_id, {"kind": "log", "message": "已按标注摘要和完整视频引用清单核实已选输入 " +
+                         "、".join(annotations.values()) + "。"}, settings)
         required_ids = {row["id"] for row in required_inputs}
         diagnostic = ("\n".join(f"{row['label']}: {row['detail']}" for row in ordinary_inputs)
                       if has_contract else guided.get("inputRepairReason", ""))
@@ -3983,7 +4131,8 @@ class Workspace:
         pinned_ids = {row.get("requirementId") for row in pinned}
         unresolved_inputs = [row for row in ordinary_inputs if row["id"] not in pinned_ids]
         fetch_media = [row for row in media_intents if media_checks[row["id"]]["status"] in {"missing", "mismatch"}
-                       and not media_checks[row["id"]].get("selectedInput")]
+                       and not media_checks[row["id"]].get("selectedInput")
+                       and (not media_checks[row["id"]].get("timingReviewKey") or media_contract.get("trusted_inventory"))]
         readings = [("研究者配置", guided.get("notes", "") or ""),
                     ("研究协议", (snapshot.get("profile") or {}).get("protocol", "") or "")]
         if model_sources:
@@ -4043,10 +4192,12 @@ class Workspace:
                 continue
             detail = check["detail"]
             if intent in fetch_media:
-                resource, source_detail = resolve_route_media(intent, media_contract, catalog)
+                confirmed = (bool(guided.get("mediaEndScope")) and not guided.get("mediaEndKey") and not route
+                             and guided["mediaEndScope"] == _media_end_scope(snapshot, intent))
+                resource, source_detail = resolve_route_media(intent, media_contract, catalog, confirmed_end=confirmed)
                 if resource:
                     manifest.append(resource)
-                    self._events(task_id, {"kind": "log", "message": f"共享资产目录未找到通过核验的视频，已确认下载来源：{resource['source']}。"},
+                    self._events(task_id, {"kind": "log", "message": f"将按固定版本复核视频，优先复用已校验的缓存。来源为 {resource['source']}。"},
                                  settings)
                     continue
                 detail = f"{detail} {source_detail}"
@@ -4066,6 +4217,7 @@ class Workspace:
         self._reject_secrets([manifest, missing], settings)
         with self.lock:
             current = self._task(task_id)["guided"]
+            current["verifiedAnnotationInputs"] = annotations
             checked_ids = required_ids | set(previous.get("checkedRequirements", ())) if same_scope else required_ids
             current["resourcePlan"] = {"scope": scope, "checkedKinds": sorted(required_kinds | {row['kind'] for row in manifest}),
                                        "checkedRequirements": sorted(checked_ids),
@@ -4144,11 +4296,13 @@ class Workspace:
             row = {"requirementId": intent["id"], "alias": intent.get("alias") or intent["id"],
                    "label": intent["label"], "status": status if status != "transfer_failed" else "incomplete",
                    "detail": check.get("detail", "")[:650]}
-            for key in ("matched", "total", "matchedPaths", "clampedVideos", "unreadableVideos", "timeMismatchVideos"):
+            for key in ("matched", "total", "matchedPaths", "clampedVideos", "unreadableVideos", "timeMismatchVideos", "uncoveredStarts"):
                 if type(check.get(key)) is int and check[key] >= 0:
                     row[key] = check[key]
             if check.get("timePolicy") == "clip-at-video-end":
                 row["timePolicy"] = check["timePolicy"]
+            if re.fullmatch("[0-9a-f]{64}", str(check.get("timingReviewKey", ""))):
+                row["timingReviewKey"] = check["timingReviewKey"]
             path, shape = check.get("path"), check.get("shape")
             if _asset_root(path) == path and path and shape in {"directory", "file"}:
                 if self._nonsecret_text(path, settings=settings) == path:
@@ -4278,6 +4432,10 @@ class Workspace:
                 guided["datasetInspection"] = self._store_dataset_inspection(task_id, inspection, settings)
                 video_inputs = [row for row in _active_input_requirements(guided) if row["role"] == "video"]
                 local_resources, local_bindings, media = [], [], None
+                settings.pop("mediaEndKey", None)
+                if (len(video_inputs) == 1 and guided.get("mediaEndKey")
+                        and guided.get("mediaEndScope") == _media_end_scope(snapshot, video_inputs[0])):
+                    settings["mediaEndKey"] = guided["mediaEndKey"]
                 if video_inputs and not _awaiting_evaluation_route(guided):
                     media = prepare_route_media(settings, datasets, prepared, video_inputs, emit_preparation, stop,
                                                 deadline - time.monotonic())
@@ -4289,7 +4447,13 @@ class Workspace:
                     failed_step = (guided.get("inputRequirements") or {}).get("failedStep")
                     for intent in video_inputs:
                         check = checks[intent["id"]]
-                        if check["status"] == "verified" and not check.get("selectedInput"):
+                        if check["status"] == "verified" and (not check.get("selectedInput") or check.get("clampedVideos")):
+                            if check.get("selectedInput"):
+                                # Keep the selected path for the single input mount and carry the timing metadata once.
+                                selected = next((r for r in prepared if r["name"] == intent.get("alias")), None)
+                                if not selected:
+                                    raise DatasetPreparationError("视频别名与已选输入不完全一致，请核对大小写。")
+                                check = dict(check, path=selected["source"])
                             resource, binding = _local_media_binding(intent, check, contract, failed_step)
                             local_resources.append(resource)
                             local_bindings.append(binding)
@@ -4621,12 +4785,14 @@ class Workspace:
                             del run_logs[:-50]
                         emit(event)
 
-                    code = run_generated(settings, design, datasets, collect, stop,
+                    run_settings = (repair.with_views(settings, settings["repairViews"])
+                                    if settings.get("repairViews") else settings)
+                    code = run_generated(run_settings, design, datasets, collect, stop,
                                          max(0, deadline-time.monotonic()) if fault else budget,
                                          environment=environment, execution_plan=guided.get("executionPlan"),
                                          resume=not settings.get("restartExecutionPlan"),
-                                         prepared_datasets=settings.get("preparedDatasets"),
-                                         prepared_resources=settings.get("preparedResources", ()))
+                                         prepared_datasets=run_settings.get("preparedDatasets"),
+                                         prepared_resources=run_settings.get("preparedResources", ()))
                     if (code in (0, STOPPED, GPU_WAITING) or stop.is_set() or not workflow_enabled
                             or not _workflow_execution_approved(dict(guided, design=design), settings)
                             or not all(settings.get(k) for k in (*AI_FIELDS, "apiKey"))):
@@ -4830,7 +4996,7 @@ class Workspace:
                 if guided:
                     repair_state = guided.get("experimentRepair") or {}
                     if (repair_state.get("attempt") == task["attempt"]
-                            and repair_state.get("status") in {"queued", "diagnosing", "checking", "running"}):
+                            and repair_state.get("status") in {"queued", "diagnosing", "collecting", "rediagnosing", "checking", "running"}):
                         succeeded = launcher_exit_code == 0 and not stopped and not blocker
                         repair_state.update(status="success" if succeeded else "paused" if stopped else "failed",
                                             message="验证通过，修复后实验正常退出。" if succeeded else reason)
@@ -4939,9 +5105,16 @@ class Workspace:
                 raise InputError("请在论文复现面板保存参数或冻结方案的裁决。")
             option = body.get("option")
             options = (task.get("decision") or {}).get("options", [])
+            media_choice = _media_end_option(task)
+            confirm_end = bool(media_choice and option == media_choice["id"])
+            if confirm_end:
+                options = [media_choice, *options]
             if task["status"] != "decision" or not any(row["id"] == option for row in options):
                 raise InputError("该研究决策已经处理或选项无效。")
             guided = task.get("guided")
+            label = next(row["label"] for row in options if row["id"] == option)
+            if confirm_end:
+                option = "revise"
             new_command = string_field(body, "command", 10000) if option == "revise" else ""
             requested_route = string_field(body, "evaluationRouteId", 72)
             selected_route = None
@@ -4961,10 +5134,18 @@ class Workspace:
                 if guided:
                     raise InputError("此任务使用已生成的实验代码，继续验证时将创建新的实验目录。")
                 task["command"] = self._nonsecret_text(new_command, reject=True)
-            label = next(row["label"] for row in options if row["id"] == option)
             self._record(task, f"决定「{label}」。", source="researcher")
             task.update(decision=None, updatedAt=timestamp())
             if option == "revise":
+                if confirm_end:
+                    intent = next(r for r in _active_input_requirements(guided) if r["role"] == "video")
+                    guided["mediaEndScope"] = _media_end_scope(task, intent)
+                    guided["mediaEndKey"] = next(r.get("timingReviewKey", "") for r in guided["mediaVerification"]
+                                                 if r["requirementId"] == intent["id"])
+                    self._record(task, media_choice["description"], source="researcher")
+                elif media_choice or selected_route:
+                    guided.pop("mediaEndScope", None)
+                    guided.pop("mediaEndKey", None)
                 if selected_route:
                     guided["evaluationRoute"] = selected_route.copy()
                     self._record(task, f"选择评测路线「{selected_route['label']}」。", source="researcher")

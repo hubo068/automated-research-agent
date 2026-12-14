@@ -1008,7 +1008,7 @@ def prepare_guided_datasets(settings, datasets, emit, stop, budget_seconds, *, w
 
 
 def _probe_media(settings, client, sftp, project_dir, root, references, emit, stop, deadline, *,
-                 selected=False, time_policy="strict"):
+                 selected=False, time_policy="strict", inventory_digest=""):
     interpreter = settings.get("remotePython")
     interpreter = interpreter if _valid_python_path(interpreter) else "python3"
     stem = posixpath.join(project_dir, ".media-" + uuid4().hex)
@@ -1017,6 +1017,7 @@ def _probe_media(settings, client, sftp, project_dir, root, references, emit, st
     cutoffs = {}
     expected_ends = {row.get("path") or row["id"]: row.get("max_seconds") for row in references}
     malformed = False
+    approved = settings.get("mediaEndKey", "")
 
     def capture(event):
         nonlocal malformed
@@ -1046,6 +1047,7 @@ def _probe_media(settings, client, sftp, project_dir, root, references, emit, st
         payload = {"root": root, "references": references, "exact_root": selected,
                    "scope": root if selected else _asset_directory(settings, project_dir),
                    "time_policy": time_policy,
+                   "inventory_digest": inventory_digest, "approved_key": approved,
                    "timeout": deadline - time.monotonic() - 1}
         _write_sftp(sftp, request, json.dumps(payload, ensure_ascii=True))
         created.append(request)
@@ -1062,7 +1064,8 @@ def _probe_media(settings, client, sftp, project_dir, root, references, emit, st
             "verified", "missing", "mismatch", "ambiguous", "incomplete"}:
         check = result[0]
         expected = check.get("clampedVideos", 0)
-        clip_allowed = time_policy == check.get("timePolicy") == "clip-at-video-end"
+        matched_key = bool(approved and inventory_digest and check.get("timingReviewKey") == approved)
+        clip_allowed = check.get("timePolicy") == "clip-at-video-end" and (time_policy == "clip-at-video-end" or matched_key)
         if not malformed and type(expected) is int and expected == len(cutoffs) and (not expected or clip_allowed):
             if cutoffs:
                 check["cutoffLimits"] = cutoffs
@@ -1079,7 +1082,12 @@ def _log_media_check(emit, label, check):
     path = check.get("path")
     path_note = f" 核验路径为 {path}。" if path else ""
     if check["status"] == "verified":
-        _log(emit, f"视频资源「{label}」已通过核验{count}，可绑定。{path_note}")
+        limits = check.get("cutoffLimits", {})
+        note = ""
+        if check.get("timePolicy") == "clip-at-video-end" and limits:
+            examples = "、".join(f"{name[:100]} 截至 {end:g} 秒" for name, end in list(limits.items())[:5])
+            note = f" 其中 {len(limits)} 项按实际片尾截止，原标注保留。{examples}。"
+        _log(emit, f"视频资源「{label}」已通过核验{count}，可绑定。{note}{path_note}")
     else:
         _log(emit, f"视频资源「{label}」待核验{count}。{check['detail']}{path_note}", "warning")
 
@@ -1114,7 +1122,7 @@ def prepare_route_media(settings, datasets, prepared, requirements, emit, stop, 
                 limit = min(until, time.monotonic() + 180)
                 if manual:
                     check = _probe_media(settings, client, sftp, project_dir, manual, contract["references"],
-                                         send, abort, limit, selected=True)
+                                         send, abort, limit, selected=True, inventory_digest=contract.get("inventory_digest", ""))
                     if not check.get("path"):
                         try:
                             if stat.S_ISDIR(sftp.lstat(manual).st_mode or 0) and sftp.normalize(manual) == manual:
@@ -1129,7 +1137,7 @@ def prepare_route_media(settings, datasets, prepared, requirements, emit, stop, 
                     if shared_check is None:
                         send({"kind": "log", "message": "正在从共享资产目录查找原始视频并核对标注时间点。"})
                         shared_check = _probe_media(settings, client, sftp, project_dir, root, contract["references"],
-                                                    send, abort, limit)
+                                                    send, abort, limit, inventory_digest=contract.get("inventory_digest", ""))
                     check = shared_check
                 results[row["id"]] = dict(check, selectedInput=bool(manual))
                 _log_media_check(send, row.get("label") or row["id"], check)
@@ -1245,7 +1253,8 @@ def prepare_guided_resources(settings, resources, emit, stop, budget_seconds, *,
                         policy_note = " 已确认的原始视频按发布方的片尾规则复核。" if time_policy == "clip-at-video-end" else ""
                         _log(send, f"正在核对视频目录 {row['path']} 中的 {len(references)} 项视频引用和时长。{policy_note}")
                         check.update(_probe_media(settings, client, sftp, project_dir, row["path"],
-                                                  references, send, abort, until, time_policy=time_policy))
+                                                  references, send, abort, until, time_policy=time_policy,
+                                                  inventory_digest=media_contract.get("inventory_digest", "")))
                     else:
                         check.update(status="incomplete", detail="缺少可核验的视频标注或时间基准。")
                     row["mediaCheck"] = check

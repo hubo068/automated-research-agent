@@ -1,5 +1,6 @@
 """Find original video files that satisfy a checked annotation manifest."""
 
+import hashlib
 import json
 import math
 import os
@@ -443,7 +444,7 @@ def _ffprobe_executable():
     return None
 
 
-def _check_layout(layout, probe, boundary, deadline, time_policy, checked):
+def _check_layout(layout, probe, boundary, deadline, time_policy, checked, latest_starts=None):
     counts = {'matchedPaths': len(layout), 'matched': 0, 'timeMismatchVideos': 0, 'unreadableVideos': 0,
               'timePolicy': time_policy, 'clampedVideos': 0, 'cutoffLimits': {}}
     for reference, name, path, start, end in layout:
@@ -458,11 +459,16 @@ def _check_layout(layout, probe, boundary, deadline, time_policy, checked):
             counts.setdefault('firstUnreadableVideo', reference[:140])
             continue
         lower, upper = timing
-        uncovered_start = lower > start + _EPSILON or (time_policy == 'clip-at-video-end' and upper <= start)
+        latest = (latest_starts or {}).get(reference, start)
+        uncovered_start = lower > start + _EPSILON or (time_policy == 'clip-at-video-end' and upper <= latest)
         uncovered_end = upper + _EPSILON < end
         if uncovered_start or (uncovered_end and time_policy == 'strict'):
             counts['timeMismatchVideos'] += 1
-            counts.setdefault('firstTimeMismatch', f'{reference[:140]}（标注 {start:g}–{end:g} 秒，视频 {lower:g}–{upper:g} 秒）')
+            if uncovered_start or upper <= latest:
+                counts['uncoveredStarts'] = counts.get('uncoveredStarts', 0) + 1
+            if counts['timeMismatchVideos'] <= 5:
+                sample = f'{reference[:100]}（标注 {start:g}–{end:g} 秒，视频 {lower:g}–{upper:g} 秒）'
+                counts.setdefault('timeMismatchExamples', []).append(sample)
             continue
         if uncovered_end:
             limits = counts['cutoffLimits']
@@ -473,11 +479,38 @@ def _check_layout(layout, probe, boundary, deadline, time_policy, checked):
     return counts, False
 
 
-def validate_media(asset_root, references, *, exact_root=False, scope=None, timeout=120.0, time_policy='strict'):
+def _timing_review_key(inventory, root, layout, checked, deadline):
+    """Scope a duration decision to the observed inputs. This is not a media integrity check."""
+    if not isinstance(inventory, str) or len(inventory) != 64:
+        return ''
+    observed = []
+    try:
+        for ref, name, path, start, end in layout:
+            if time.monotonic() >= deadline:
+                return ''
+            meta = os.stat(path, follow_symlinks=False)
+            if not stat.S_ISREG(meta.st_mode):
+                return ''
+            observed.append((ref, path, start, end, meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns,
+                             checked[(path, PurePosixPath(name).suffix.lower())]))
+    except OSError:
+        return ''
+    return hashlib.sha256(json.dumps([inventory, root, sorted(observed)]).encode()).hexdigest()
+
+
+def validate_media(asset_root, references, *, exact_root=False, scope=None, timeout=120.0, time_policy='strict',
+                   inventory_digest='', approved_key=''):
     """Verify every referenced video under one root and reject competing layouts."""
     total = len(references) if isinstance(references, list) else 0
     try:
         rows = _validated_references(references)
+        latest_starts = {}
+        for row, (_, _, start, end) in zip(references, rows):
+            latest = _duration(row.get('latest_start_seconds', start))
+            if latest is None or not start <= latest <= end:
+                raise ValueError('标注中存在无效的视频起始时间。')
+            identity = row.get('path') or row['id']
+            latest_starts[identity] = max(latest_starts.get(identity, 0), latest)
         budget = float(timeout)
         if not math.isfinite(budget) or budget <= 0 or type(exact_root) is not bool:
             raise ValueError('视频核验需要有效的搜索预算和目录模式。')
@@ -497,6 +530,7 @@ def validate_media(asset_root, references, *, exact_root=False, scope=None, time
 
     deadline = time.monotonic() + budget
     shape = 'directory'
+    partial = False
     if exact_root and os.path.isfile(root):
         name = os.path.basename(requested)
         identity, parts, start, end = rows[0]
@@ -527,7 +561,17 @@ def validate_media(asset_root, references, *, exact_root=False, scope=None, time
     checked = {}
     best_info = None
     for prefix, layout in layouts:
-        info, timed_out = _check_layout(layout, probe, boundary, deadline, time_policy, checked)
+        info, timed_out = _check_layout(layout, probe, boundary, deadline, time_policy, checked, latest_starts)
+        # A strict probe must first account for every file, including all clip starts.
+        # Reuse its open/seek results only after matching the researcher's exact decision.
+        if (not timed_out and not partial and len(layouts) == 1 and time_policy == 'strict'
+                and info['timeMismatchVideos'] and not info['unreadableVideos'] and not info.get('uncoveredStarts')):
+            key = _timing_review_key(inventory_digest, root, layout, checked, deadline)
+            if key:
+                if approved_key == key:
+                    info, timed_out = _check_layout(layout, probe, boundary, deadline, 'clip-at-video-end',
+                                                    checked, latest_starts)
+                info['timingReviewKey'] = key
         if best_info is None or info['matched'] > best_info['matched']:
             best_info = info
         if timed_out:
@@ -551,7 +595,8 @@ def validate_media(asset_root, references, *, exact_root=False, scope=None, time
         return _result('verified', detail, total, path=path, shape=shape, **info)
     explanations = []
     if best_info['timeMismatchVideos']:
-        explanations.append(f'{best_info["timeMismatchVideos"]} 项视频时间范围与标注不符，例如 {best_info["firstTimeMismatch"]}。')
+        examples = '、'.join(best_info['timeMismatchExamples'])
+        explanations.append(f'{best_info["timeMismatchVideos"]} 项视频时间范围与标注不符，例如 {examples}。')
     if best_info['unreadableVideos']:
         explanations.append(f'{best_info["unreadableVideos"]} 项视频无法读取时间信息，例如 {best_info["firstUnreadableVideo"]}。')
         if not probe:
@@ -586,7 +631,8 @@ def _main():
                 signal.signal(name, _interrupt)
             signal.setitimer(signal.ITIMER_REAL, timeout + 1)
         result = validate_media(request['root'], request['references'], exact_root=request.get('exact_root', False),
-                                scope=request.get('scope'), timeout=timeout, time_policy=request.get('time_policy', 'strict'))
+                                scope=request.get('scope'), timeout=timeout, time_policy=request.get('time_policy', 'strict'),
+                                inventory_digest=request.get('inventory_digest', ''), approved_key=request.get('approved_key', ''))
     except TimeoutError as error:
         result = _result('incomplete', str(error), 0)
     except (IndexError, KeyError, OSError, TypeError, ValueError):

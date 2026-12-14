@@ -17,6 +17,19 @@ def extract(sftp, *entries, trusted_units=None):
 
 
 class MediaAnnotationsTests(unittest.TestCase):
+    def test_generic_annotation_receipt_requires_actual_complete_video_rows(self):
+        data = b"video_path,start_time_s,end_time_s\ncam/first.mp4,1,2\ncam/first.mp4,8,11\n"
+        def scan(content):
+            sftp = InspectionSFTP({"/data/labels": content, "/data/other": b'[{"some":"text"}]'})
+            return extract(sftp, ("labels.csv", "/data/labels"), ("other.json", "/data/other"))
+        first = scan(data)
+        self.assertEqual(first["parsed_sources"], ["labels.csv"])
+        self.assertEqual(first["references"][0]["latest_start_seconds"], 8)
+        self.assertFalse(first["trusted_inventory"])
+        self.assertEqual(len(first["inventory_digest"]), 64)
+        self.assertNotEqual(first["inventory_digest"], scan(data.replace(b",11", b",12"))["inventory_digest"])
+        self.assertFalse(scan(data.replace(b"end_time_s", b"end_time"))["parsed_sources"])
+
     def test_uses_known_annotation_bytes_for_elapsed_time_and_forward_question_cutoffs(self):
         rows = [{"video": "subdir/clip.mp4", "realtime": 8.5, "answer": "hidden answer"},
                 {"video": "subdir/clip.mp4", "start": 20, "end": 40, "test_info": [{"realtime": 12}]}]

@@ -762,6 +762,7 @@ legend [data-icon] { width: 14px; height: 14px; margin-right: 4px; vertical-alig
 .repair-panel[data-state="review"], .repair-panel[data-state="failed"] { background: #fff8e9; border-color: #e4d3a6; }
 .repair-panel header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .repair-panel h4, .repair-panel p { margin: 0; }
+.repair-evidence { display: grid; gap: 5px; border-left: 3px solid var(--accent); padding: 8px 12px; background: #ffffffad; overflow-wrap: anywhere; }
 .repair-panel p, .repair-panel small, .repair-panel header span { line-height: 1.6; overflow-wrap: anywhere; }
 .repair-panel small, .repair-panel header span { color: var(--muted); font-size: 12px; }
 .repair-panel article { min-width: 0; display: grid; gap: 5px; border-top: 1px solid var(--line); padding-top: 10px; }
