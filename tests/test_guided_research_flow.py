@@ -1,6 +1,7 @@
 """End-to-end workbench test with deterministic external-service responses."""
 
 import json
+import os
 import re
 import secrets
 import shutil
@@ -42,9 +43,12 @@ BASELINE_CODE = '''def run_baseline(data, seed):
 '''
 ENTRY = '''import argparse
 import json
+import os
 from pathlib import Path
 
 {import_baseline}
+protocol = json.loads(os.environ['RESEARCH_PROTOCOL'])
+assert protocol["scoring"] == "mean"
 parser = argparse.ArgumentParser()
 parser.add_argument("--data-dir", required=True)
 parser.add_argument("--output-dir", required=True)
@@ -63,7 +67,11 @@ class GuidedResearchFlowTests(unittest.TestCase):
     def setUp(self):
         self.root = Path.cwd() / (".test-guided-flow-" + uuid4().hex[:12])
         self.root.mkdir()
-        self.addCleanup(shutil.rmtree, self.root)
+        # Nested dependency cache keys can take test paths beyond MAX_PATH.
+        cleanup = str(self.root)
+        if os.name == "nt" and not cleanup.startswith("\\\\?\\"):
+            cleanup = "\\\\?\\" + cleanup
+        self.addCleanup(shutil.rmtree, cleanup)
         self.workspace = server.Workspace(self.root / "workspace", seed_demo=False)
         self.addCleanup(self.workspace.close)
         self.sftp = FakeSFTP(self.root)
@@ -102,6 +110,71 @@ class GuidedResearchFlowTests(unittest.TestCase):
 
     def task(self, task_id):
         return next(row for row in self.request(f"/api/state?taskId={task_id}")["tasks"] if row["id"] == task_id)
+
+    def source_editor_task(self, count=2):
+        task = server.new_task(dict(title="Edit inputs", goal="Verify bindings", guided=True, mode="ssh"))
+        rows = [dict(name=f"input{i}", source=f"/assets/input{i}.json") for i in range(count)]
+        task.update(status="decision", guided=dict(
+            stage="data_error", workflowVersion=1, datasets=rows, target=self.workspace._remote_target(),
+            papers=[], analyses=[], directions=[dict(id="one", title="Verify")], selectedDirectionId="one", notes="",
+            dataPreparation=dict(status="failed", total=count), datasetInspection=[{"name": "input0"}],
+            executionSteps=[{"state": "success"}], codeGeneration={"scope": "old"},
+            executionPlan=dict(inputs=[dict(parameter="first", alias="input0"),
+                                       dict(parameter="last", alias=rows[-1]["name"])], oasisConfig="input0")))
+        self.workspace.tasks[task["id"]] = task
+        self.workspace._save()
+        return task["id"], f"/api/tasks/{task['id']}/dataset-sources", rows
+
+    def test_remove_selected_source_only_then_retry(self):
+        tid, endpoint, rows = self.source_editor_task()
+        self.workspace.workflow_inputs[tid] = {"preparedDatasets": rows}
+        removal = dict(name="input0", currentSource=rows[0]["source"])
+        self.request(endpoint, dict(removals=[removal]))
+        g = self.task(tid)["guided"]
+        self.assertEqual(g["datasets"], [rows[1]])
+        self.assertEqual(g["dataPreparation"]["total"], 1)
+        self.assertNotIn(tid, self.workspace.workflow_inputs)
+        self.assertNotIn("codeGeneration", self.workspace.tasks[tid]["guided"])
+        self.assertFalse(g.get("datasetInspection") or g.get("executionSteps"))
+        self.assertEqual(g["executionPlan"]["inputs"], [dict(parameter="last", alias="input1")])
+        self.assertFalse(g["executionPlan"]["oasisConfig"])
+        self.assertTrue(g["canEditDatasetSources"])
+        self.assertNotIn(tid, self.workspace.run_configs)
+        with patch.object(self.workspace, "_dispatch") as dispatch:
+            self.request(endpoint, dict(removals=[dict(name="input1", currentSource=rows[1]["source"])],
+                                        additions=[dict(name="right", source="/assets/right")], retry=True))
+            dispatch.assert_called_once()
+        queued = self.workspace.tasks[tid]
+        self.assertEqual(queued["status"], "queued")
+        self.assertEqual(queued["guided"]["stage"], "data")
+        self.assertEqual(queued["guided"]["datasets"], [dict(name="right", source="/assets/right")])
+
+    def test_remove_replace_and_add_at_limit_preserves_reused_alias_mapping(self):
+        tid, endpoint, rows = self.source_editor_task(16)
+        self.request(endpoint, dict(removals=[dict(name="input0", currentSource=rows[0]["source"])],
+                                    changes=[dict(name="input1", currentSource=rows[1]["source"], source="/assets/new")],
+                                    additions=[dict(name="input0", source="/assets/right")]))
+        g = self.task(tid)["guided"]
+        self.assertEqual(len(g["datasets"]), 16)
+        self.assertEqual(g["datasets"][0]["source"], "/assets/new")
+        self.assertEqual(g["datasets"][-1], dict(name="input0", source="/assets/right"))
+        self.assertEqual(g["executionPlan"]["oasisConfig"], "input0")
+        self.assertEqual(len(g["executionPlan"]["inputs"]), 2)
+
+    def test_invalid_source_removals_are_atomic(self):
+        tid, endpoint, rows = self.source_editor_task()
+        a, b = [dict(name=r["name"], currentSource=r["source"]) for r in rows]
+        for body in (dict(removals=[a, b]), dict(removals=[a, a]), dict(removals=[dict(a, currentSource="/stale")]),
+                     dict(removals=[dict(a, name="missing")]), dict(removals=[a], changes=[dict(a, source="/other")]),
+                     dict(removals=[a], additions=[dict(name="INPUT1", source="/other")]), dict(removals="input0"),
+                     dict(removals=[None]), dict(removals=[a], retry="true")):
+            with self.subTest(body=body):
+                self.request(endpoint, body, expected=400)
+                self.assertEqual(self.task(tid)["guided"]["datasets"], rows)
+                self.assertNotIn(tid, self.workspace.run_configs)
+        self.workspace.tasks[tid]["status"] = "running"
+        self.request(endpoint, dict(removals=[a]), expected=400)
+        self.assertEqual(self.workspace.tasks[tid]["guided"]["datasets"], rows)
 
     def wait(self, task_id, predicate):
         deadline = time.monotonic() + 12
@@ -142,6 +215,7 @@ class GuidedResearchFlowTests(unittest.TestCase):
                      "sys.path.insert(0, os.path.dirname(entry)); runpy.run_path(entry, run_name='__main__')")
         result = subprocess.run([sys.executable, "-B", "-u", "-c", bootstrap, str(entry), "--data-dir", str(data_dir), "--output-dir",
                                  str(output_dir)], cwd=entry.parent, capture_output=True,
+                                env={**os.environ, **config["runEnvironment"]},
                                 timeout=max(1, min(8, deadline - time.monotonic())))
         for chunk, level in ((result.stdout, "info"), (result.stderr, "warning")):
             lines = _OutputLines(emit, level)
@@ -168,6 +242,11 @@ class GuidedResearchFlowTests(unittest.TestCase):
                                     "experiment": "Evaluate the candidate with the original data and a matched reference.",
                                     "datasetQueries": ["sensor dataset"]}
                                    for idea in ("Adaptive smoothing", "Grouped smoothing", "Robust smoothing")]}
+        if "dependencyContext" in payload:
+            self.assertTrue(payload["datasetInspection"])
+            self.assertIn("sensor.json", str(payload["currentInputs"]))
+            self.assertEqual(payload["requiredInputs"], [])
+            return {"requirements": [], "pilot": False}
         if "referenceTitle" in payload:
             self.assertEqual(payload["referenceTitle"], RELATED_TITLE)
             if not payload["confirmedSettings"]:
@@ -179,7 +258,11 @@ class GuidedResearchFlowTests(unittest.TestCase):
             return {"status": "ready", "assumptions": [], "content": BASELINE_CODE,
                     "evidence": RELATED_TEXT.split(". ")[0], "requirements": [],
                     "contract": "Read values and report trailing-window means."}
+        if "required" in payload:
+            self.assertIn("scoring", payload["required"])
+            return {"parameters": [{"key": "scoring", "value": "mean"}]}
         if "targetFile" in payload:
+            self.assertEqual(payload["frozenProtocol"]["parameters"], {"scoring": "mean"})
             with_baseline = "publishedBaseline" in payload
             comparison = ('reference = run_baseline(data, 0)["observations"]\n'
                           'result["baseline"] = sum(reference) / len(reference)')
@@ -253,9 +336,16 @@ class GuidedResearchFlowTests(unittest.TestCase):
             self.assertEqual([row["id"] for row in receipt["assumptions"]], ["width"])
             self.request(endpoint + "/baseline", {"action": "confirm", "finishedAt": receipt["finishedAt"],
                                                   "values": [{"id": "width", "value": 2}]})
+        draft = self.wait(task_id, lambda row: row["guided"]["stage"] == "protocol_review"
+                          and row["status"] == "decision")
+        self.assertTrue(draft["guided"]["canManageProtocol"])
+        self.assertFalse(draft["guided"].get("design"))
+        self.request(endpoint + "/protocol", {"action": "confirm", "confirmed": True,
+                     "id": draft["guided"]["experimentProtocol"]["id"], "values": {"scoring": "mean"}})
         ready = self.wait(task_id, lambda row: row["guided"]["stage"] == "candidate_review"
                           and row["status"] == "decision")
         guided = ready["guided"]
+        self.assertEqual(guided["experimentProtocol"]["status"], "frozen")
         self.assertEqual(guided["baselineSelection"], {"mode": "reproduce" if reproduce else "skip",
                                                       "paperId": related_id if reproduce else ""})
         self.assertEqual(guided["dataPreparation"]["status"], "ready")

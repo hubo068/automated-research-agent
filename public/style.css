@@ -1,3 +1,17 @@
+.dependency-diagram { margin: 12px 0; padding: 14px; border: 1px solid var(--line); background: #f7faff; border-radius: 10px; font-size: 13px; color: #263f5e; overflow-wrap: anywhere; }
+.dependency-diagram .dep-title, .dependency-diagram .dep-path { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.dependency-diagram .dep-title { justify-content: space-between; }
+.dependency-diagram .dep-inputs, .dependency-diagram .dep-path { margin: 8px 0; }
+.dependency-diagram .dep-path > code { color: #1648a4; font-weight: 600; }
+.dependency-diagram code { border-radius: 4px; background: #e9f1fd; font-size: 12px; padding: 2px 5px; white-space: normal; overflow-wrap: anywhere; line-height: 1.9; }
+.dependency-diagram .dep-status { color: var(--muted); font-size: 12px; }
+.dependency-diagram .dep-status:is([data-status=passed],[data-status=reused],[data-status=built],[data-status=initialized]) { color: #086853; }
+.dependency-diagram .dep-status[data-status=failed] { color: #a03720; }
+.dependency-diagram summary { cursor: pointer; color: #174696; font-weight: 600; }
+.dependency-diagram ol { padding: 0; list-style: none; margin: 0; }
+.dependency-diagram ol li { margin-top: 8px; padding: 4px 12px 10px; border-left: 3px solid #789ad5; background: white; }
+.dependency-diagram p, .dependency-diagram small { color: var(--muted); line-height: 1.65; margin: 5px 0; font-size: 12px; }
+
 :root {
   --bg: #f3f6fb;
   --paper: #fff;
@@ -126,6 +140,28 @@ a { color: var(--accent-dark); }
 .decision-panel { display: grid; gap: 9px; margin: 0 0 16px; padding: 16px 19px; border: 1px solid #e4d3a6; border-radius: 12px; background: #fbf4e0; color: #593d15; }
 .decision-panel h3 { margin: 0; display: flex; align-items: center; gap: 8px; font-size: 14px; }
 .decision-panel p { margin: 0; line-height: 1.6; }
+.protocol-panel, .protocol-summary { padding: 18px 20px; margin: 0 0 16px; background: var(--paper); border: 1px solid var(--line); border-radius: 12px; overflow-wrap: anywhere; }
+.protocol-panel h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 16px; }
+.protocol-panel p, .protocol-panel small, .protocol-summary p { margin: 6px 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.protocol-panel .protocol-warning { color: #87510e; }
+.protocol-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 12px; margin: 16px 0; }
+.protocol-field { background: var(--bg); padding: 14px; min-width: 0; border-radius: 10px; }
+.protocol-field label { display: block; font-weight: 600; }
+.protocol-field code { color: var(--muted); font-weight: 400; }
+.protocol-field input, .protocol-field textarea { display: block; width: 100%; margin: 6px 0; font-weight: 400; line-height: 1.5; }
+.protocol-field textarea { resize: vertical; min-height: 84px; }
+.protocol-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.protocol-actions .button { white-space: normal; }
+.protocol-model { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.model-suggestions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr)); gap: 12px; margin: 12px 0; }
+.model-suggestion { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel, white); }
+.model-suggestion:first-child { border-color: var(--accent); }
+.model-suggestion .button { margin-top: auto; }
+.model-suggestion code { font-size: 12px; word-break: break-all; }
+#protocol-slot { scroll-margin-top: 86px; }
+.protocol-summary summary { cursor: pointer; color: var(--accent-dark); font-weight: 600; }
+.protocol-summary dl { display: grid; grid-template-columns: minmax(70px, 1fr) 4fr; gap: 8px; line-height: 1.6; }
+.protocol-summary dd { margin: 0; }
 .revision-label { max-width: 520px; }
 .decision-options { display: flex; gap: 7px; flex-wrap: wrap; }
 .decision-options .button { color: #61400d; border-color: #e1cea5; background: #fffaf0; }
@@ -491,6 +527,10 @@ legend [data-icon] { width: 14px; height: 14px; margin-right: 4px; vertical-alig
 .editing-dialog { width: min(880px, calc(100vw - 28px)); }
 .journal-dialog { width: min(560px, calc(100vw - 28px)); }
 .settings-dialog { width: min(770px, calc(100vw - 24px)); }
+.code-space-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+#code-space-status { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#code-space-status strong { color: var(--text); }
+#code-space-refresh { min-height: 28px; padding: 4px 9px; font-size: 12px; }
 .github-token-row { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px 12px; }
 .github-token-row label { flex: 1 1 210px; min-width: 0; }
 .github-token-row button { min-height: 36px; }
@@ -671,6 +711,12 @@ legend [data-icon] { width: 14px; height: 14px; margin-right: 4px; vertical-alig
 .archived-author { margin-top: 5px; }
 .author-corresponding { padding-top: 8px; border-top: 1px solid var(--line); }
 .directory-delete-question { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
+#task-delete-project { display: grid; gap: 8px; min-width: 0; padding: 12px 14px; background: #f5f8fc; border: 1px solid #d8e2ef; border-radius: 9px; }
+#task-delete-project label { flex-direction: row; align-items: center; cursor: pointer; font-size: 14px; }
+#task-delete-remote { margin: 0 3px 0 0; width: 16px; height: 16px; accent-color: #9b3930; }
+#task-delete-path { color: #344968; overflow-wrap: anywhere; white-space: pre-wrap; line-height: 1.6; }
+#task-delete-project:has(:checked) { background: #fff8f5; border-color: #efcfbf; }
+#task-delete-project:has(:checked) label { color: #8d3328; }
 .danger-button { color: #fff; background: #9b3930; border-color: #9b3930; }
 .danger-button:hover { background: #7c2e27; border-color: #7c2e27; }
 .task-author-list { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 5px; font-size: 12px; }
@@ -981,6 +1027,11 @@ legend [data-icon] { width: 14px; height: 14px; margin-right: 4px; vertical-alig
 .github-file-check input { margin: 0; accent-color: var(--accent); flex: 0 0 auto; }
 .github-stale { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; color: #744923; }
 .manual-dataset-rows { display: grid; min-width: 0; gap: 7px; }
+.selected-source-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.selected-source-row label { min-width: 0; overflow-wrap: anywhere; }
+.selected-source-row.pending-removal label { color: #795336; text-decoration: line-through; }
+.selected-source-row.pending-removal input { background: #f2f4f7; color: #677589; }
+#task-dataset-sources-dialog [data-mapping-warning] { margin: 0; color: #8b4b12; overflow-wrap: anywhere; }
 .manual-dataset-row { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr) auto; gap: 7px; align-items: end; }
 @media (max-width: 610px) {
   .manual-dataset-row { grid-template-columns: minmax(0, 1fr) auto; }

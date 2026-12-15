@@ -18,7 +18,8 @@ _FIELDS = {"model_id", "model_name_or_path", "pretrained_model_name_or_path", "t
            "checkpoint_path", "model_path", "backbone_id", "processor_name", "model_name", "model_repo_id"}
 _CONFIG = re.compile(r"""(?im)(?:^|(?<=[{,]))\s*["']?(""" + "|".join(sorted(_FIELDS)) +
                      r""")["']?\s*:\s*["']?([A-Za-z0-9_./-]+)(?=["'\s,}\]]|$)""")
-_KNOWN = {"qwen3_vl_8b_instruct": "Qwen/Qwen3-VL-8B-Instruct"}
+_KNOWN = {"qwen3_vl_8b_instruct": "Qwen/Qwen3-VL-8B-Instruct",
+          "qwen3_embedding_06b": "Qwen/Qwen3-Embedding-0.6B"}
 _QUALIFIED = re.compile(r"(?<![a-zA-Z0-9_./-])([a-zA-Z0-9_][\w.-]*/[a-zA-Z0-9_][\w.-]*[a-zA-Z0-9_])(?![\w/-])", re.ASCII)
 _LOAD = {"from_pretrained", "snapshot_download", "hf_hub_download", "torch.load", "torch.hub.load",
          "SentenceTransformer", "load_file", "load_state_dict_from_url"}
@@ -31,6 +32,32 @@ def repo_id(value):
 
 def _alias(name):
     return re.sub(r"[._-]+", "_", name.casefold())
+
+
+def known_repository(alias):
+    return _KNOWN.get(_alias(alias))
+
+
+def model_interface(alias, detail=""):
+    """Interpret the requested input, never a model-provided instruction or path."""
+    value = f"{alias} {detail}".casefold()
+    if re.search(r"embedding|embedder|嵌入|文本向量|向量编码", alias, re.I):
+        return "embedding"
+    if re.search(r"(?:^|[^a-z])(?:vlm?|multimodal)(?:[^a-z]|$)|视觉语言|多模态|vision.language|image.text", value):
+        return "vision_logits" if re.search(r"logit|二元|二分类", value) else "vision_language"
+    if re.search(r"embedding|embedder|嵌入|文本向量|向量编码", value):
+        return "embedding"
+    if re.search(r"llm|causallm|text.generation|文本生成|语言生成", value):
+        return "text_generation"
+    return "model"
+
+
+def interface_parts(interface):
+    if interface in ("vision_logits", "vision_language"):
+        return ["weights", "config", "processor", "tokenizer"]
+    if interface in ("embedding", "text_generation"):
+        return ["weights", "config", "tokenizer"]
+    return ["weights", "config"]
 
 
 def _field_parts(field):
@@ -229,6 +256,13 @@ def model_requirements(guided, resources=()):
             add(match[1], match[2], ["config", "weights"], role, "研究者配置")
     for raw in direction.get("modelRequirements", []):
         add(raw["repoId"], raw.get("revision"), raw["components"], raw["role"], "研究点与论文证据")
+    protocol = guided.get("experimentProtocol") or {}
+    frozen = protocol.get("models", {}) if protocol.get("status") == "frozen" else {}
+    for name, choice in frozen.items():
+        # Keep the reviewed alias even after a successful run clears inputRequirements.
+        if repo_id(choice.get("repoId")):
+            add(choice["repoId"], choice.get("revision"), interface_parts(choice.get("interface")), "candidate",
+                "已确认的实验协议", resource={"id": name})
     for row in resources:
         if row.get("kind") == "model" or row.get("repoKind") == "model":
             add(row.get("repoId") or row["id"], row.get("revision"), ["weights", "config"],
@@ -287,6 +321,8 @@ def model_requirements(guided, resources=()):
         alias = resource["id"] if resource else raw
         if not issue and re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", raw, re.ASCII):
             manual_repo = guided.get("modelRepositories", {}).get(raw)
+            if raw in frozen and manual_repo != frozen[raw]["repoId"]:
+                issue = "模型别名与已确认协议不符。"
             matches = aliases.get(raw) or {x for x in known if _alias(x.split("/")[-1]) == _alias(raw)}
             if repo_id(manual_repo):
                 repo = manual_repo
@@ -295,11 +331,15 @@ def model_requirements(guided, resources=()):
             elif len(matches) > 1:
                 issue = "同一别名对应多个模型仓库，请确认仓库 ID。"
             else:
-                repo = _KNOWN.get(_alias(raw), raw)
+                repo = known_repository(raw) or raw
         if repo == _KNOWN["qwen3_vl_8b_instruct"] and "weights" in parts:
             parts = [*parts, "tokenizer", "processor"]
         merge(repo, rev, parts, role, evidence, issue, loader, resource, alias)
     for row in result.values():
+        checks = sorted({choice["interface"] for choice in frozen.values()
+                         if choice.get("repoId") == row["repoId"] and choice.get("interface")})
+        if checks:
+            row["interfaces"] = checks
         row["canResolve"] = bool((not row["issue"] or row["issue"].startswith("同一别名"))
                                  and re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", row["repoId"], re.ASCII)
                                  and "checkpoint" not in row["components"])
@@ -352,25 +392,29 @@ def model_files(row, files):
             raise ModelFailure("HF_MANIFEST_INVALID")
         selected.append(f)
     names = {f["path"] for f in selected}
-    if "weights" in row["components"]:
+    check_layout(names, row["components"])
+    if not 1 <= len(selected) <= FILE_LIMIT or len(names) != len(selected):
+        raise ModelFailure("HF_MANIFEST_INVALID")
+    return sorted(selected, key=lambda f: (f["path"].endswith(".safetensors"), f["path"]))
+
+
+def check_layout(names, components):
+    if "weights" in components:
         if not any(n.endswith(".safetensors") for n in names):
             raise ModelFailure("MODEL_FORMAT_UNSUPPORTED", "未找到可安全自动核验的 safetensors 权重，请人工核实模型格式。")
         shards = [m for n in names if (m := re.fullmatch(r"model-(\d+)-of-(\d+)\.safetensors", n))]
         if shards and ("model.safetensors.index.json" not in names or any(int(s[2]) != len(shards) for s in shards)
                        or {int(s[1]) for s in shards} != set(range(1, len(shards) + 1))):
             raise ModelFailure("MODEL_SHARD_MISSING", "官方文件清单中的权重分片或索引不完整。")
-    if "config" in row["components"] and "config.json" not in names:
+    if "config" in components and "config.json" not in names:
         raise ModelFailure("HF_MANIFEST_INVALID")
-    if "tokenizer" in row["components"] and not names.intersection({
+    if "tokenizer" in components and not names.intersection({
             "tokenizer.json", "vocab.txt", "vocab.json", "spiece.model", "tokenizer.model",
             "sentencepiece.bpe.model", "tekken.json", "qwen.tiktoken"}):
         raise ModelFailure("MODEL_TOKENIZER_MISSING", "官方清单缺少分词器文件，已暂停下载。")
-    if "processor" in row["components"] and not names.intersection({
+    if "processor" in components and not names.intersection({
             "preprocessor_config.json", "processor_config.json", "feature_extractor_config.json"}):
         raise ModelFailure("MODEL_PROCESSOR_MISSING", "官方清单缺少处理器配置，已暂停下载。")
-    if not 1 <= len(selected) <= FILE_LIMIT or len(names) != len(selected):
-        raise ModelFailure("HF_MANIFEST_INVALID")
-    return sorted(selected, key=lambda f: (f["path"].endswith(".safetensors"), f["path"]))
 
 
 def public_model(row, stop, deadline):

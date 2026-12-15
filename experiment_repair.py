@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import experiment_dependencies as dependencies
 import difflib
 import hashlib
 import json
@@ -120,6 +121,9 @@ def failure(task, code, logs):
         (r["step"] for r in guided.get("executionSteps", []) if r.get("state") == "failed"), "run"
     )
     required_stages = {r.get("stage") for r in needs}
+    pilot = (guided.get("dependencyProgress") or {}).get("@pilot") or {}
+    if pilot.get("attempt") == task["attempt"] and pilot.get("status") == "failed" and pilot.get("stage"):
+        step = pilot["stage"]
     if len(required_stages) == 1 and next(iter(required_stages)):
         step = next(iter(required_stages))
     messages = [r.get("message", "") for r in logs if r.get("source") in ("runner", "recorded")]
@@ -385,6 +389,9 @@ def request_patch(task, settings, fault, models, fixes, history, stop, timeout):
             for h in history[-2:]
         ],
     }
+    if graph := task["guided"].get("dependencyPlan"):
+        payload["dependencyPlan"] = graph
+        payload["dependencyRules"] = dependencies.RULES
     for k in ("logs", "blocker"):
         payload["failure"][k] = _redact(payload["failure"][k])
     return _model_json(
@@ -722,6 +729,7 @@ def make_patch(design, response, fixes):
 
 def check_patch(guided, candidate, settings):
     checked = validate_design(candidate)
+    dependencies.check_code(guided, checked)
     validate_experiment_baseline(checked, guided.get("baselineReproduction") or {})
     inputs = settings.get("preparedDatasets") or []
     extra, _ = execution_resource_inputs(inputs, settings.get("preparedResources") or [])
@@ -794,6 +802,7 @@ def smoke_test(settings, candidate, aliases, emit, stop, deadline):
 
         with client.open_sftp() as sftp:
             project = _create_project(sftp, *_project_location(settings))
+            send({"kind": "deployment", "projectPath": project})
             name = posixpath.join(project, ".repair-" + uuid4().hex + ".json")
             _write_sftp(sftp, name, payload)
             try:

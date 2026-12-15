@@ -34,6 +34,10 @@ from connections import ConnectionMonitor, check_ai
 from evaluation import evaluate, literature_rows, metric_specs
 from experiment_plan import STAGES, preflight_execution_plan, suggest_execution_mode, validate_execution_plan
 import experiment_repair as repair
+import experiment_protocol as protocol
+import experiment_dependencies as dependencies
+import model_recommendations
+import guided_research
 from github_client import GitHubClient
 from github_datasets import discover_datasets, is_github_explanatory_media_source, is_github_non_dataset_source
 from gpu_resources import GPU_WAITING, list_remote_gpus, normalize_gpu_uuid
@@ -47,7 +51,7 @@ from model_assets import model_requirements, repo_id
 from model_transfer import mirror_url
 from guided_runner import (prepare_guided_models, ASSET_PREPARATION_PHASE, DATASET_PREPARATION_PHASE, DatasetPreparationError,
                            ExecutionPlanError, GuidedRunError, prepare_guided_datasets, prepare_guided_resources,
-                           execution_resource_inputs, prepare_route_media,
+                           delete_guided_project, execution_resource_inputs, prepare_route_media,
                            probe_conda_environments, probe_disk_space,
                            probe_environment, run_generated,
                            search_remote_files, validate_datasets, validate_design)
@@ -88,7 +92,7 @@ GPU_RECHECK_SECONDS = 8
 ACTIVE = {"planning", "running"}
 FINISHED = {"completed", "failed", "stopped"}
 GUIDED_RECOVERABLE = {"literature_error": "literature", "design_error": "design"}
-PRE_DEPLOYMENT_STAGES = {"literature", "data", "baseline", "baseline_review", "design", "candidate_review", "choose"}
+PRE_DEPLOYMENT_STAGES = {"literature", "data", "baseline", "baseline_review", "design", "protocol_review", "candidate_review", "choose"}
 WORKFLOW_PREPARED_FIELDS = ("preparedDatasets", "preparedResources", "preparedModels", "preparedModelRevisions",
                             "datasetPreparationSeconds", "workflowDataScope")
 WORKFLOW_EXECUTION_RESOURCES = {"baseline", "code", "model", "generator", "scorer"}
@@ -110,6 +114,7 @@ RESEARCH_CHAT_COMMANDS = {
     "开始文献方法重现": "start_baseline", "重试文献方法重现": "start_baseline",
     "直接实现新方法": "skip_baseline", "跳过文献重现": "skip_baseline",
     "重新生成新方法代码": "regenerate_candidate", "自动准备并继续": "prepare_resources",
+    "重新规划依赖并继续": "prepare_resources",
 }
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -512,7 +517,17 @@ def _capture_input_requirements(guided, detail, step=""):
         guided.pop("evaluationRoute", None)
         if len(routes) == 1:
             guided["evaluationRoute"] = routes[0].copy()
+    if any(r["role"] == "protocol" for r in parsed["requirements"]):
+        # A protocol-only failure is not a replacement inventory. Keep the earlier
+        # media/scorer contracts so their authorization can be rechecked.
+        old = guided.get("inputRequirements") or {}
+        keys = {r.get("alias") or r["id"] for r in parsed["requirements"]}
+        parsed["requirements"].extend(r for r in old.get("requirements", [])
+                                      if r["role"] not in {"unknown", "protocol"}
+                                      and (r.get("alias") or r["id"]) not in keys
+                                      and (not r.get("routeId") or r["routeId"] == selected.get("id")))
     guided["inputRequirements"] = {**parsed, "failedStep": step}
+    protocol.classify(guided)
 
 
 def _active_input_requirements(guided, *, include_comparison=False):
@@ -520,7 +535,7 @@ def _active_input_requirements(guided, *, include_comparison=False):
     route_id = (guided.get("evaluationRoute") or {}).get("id", "")
     skipped = not include_comparison and (guided.get("baselineReproduction") or {}).get("status") == "skipped"
     return [row for row in blocked.get("requirements", []) if (not row["routeId"] or row["routeId"] == route_id)
-            and (not skipped or row["role"] != "baseline")]
+            and row["role"] != "protocol" and (not skipped or row["role"] != "baseline")]
 
 
 def _missing_media(intent, detail, *, status="视频待核验"):
@@ -765,6 +780,7 @@ class Workspace:
         self.direction_regeneration_jobs = {}
         self.decision_chat_jobs = {}
         self.environment_jobs = {}
+        self.project_deletions = {}
         self.journal_slots = threading.BoundedSemaphore(2)
         self.connections = ConnectionMonitor()
         self.settings = dict(DEFAULTS, apiKey="", remotePassword="", githubToken="")
@@ -810,6 +826,9 @@ class Workspace:
             if existing_workspace:
                 self._recover_execution_blocker(task)
                 guided = task.get("guided") or {}
+                if guided.get("workflowVersion") == 1 and task["status"] in ("decision", "guided_error"):
+                    self._recover_protocol(task)
+                    protocol.recover_contracts(task)
                 repairs = guided.get("experimentRepair") or {}
                 if repairs.get("status") in {"diagnosing", "collecting", "rediagnosing", "checking", "running", "queued"}:
                     repairs.update(status="paused", message="工作台已重启，自动修复暂停。请核对上次记录后继续。")
@@ -1015,6 +1034,8 @@ class Workspace:
         task = self.tasks.get(task_id)
         if task is None:
             raise InputError("找不到研究任务。")
+        if writable and task_id in self.project_deletions:
+            raise InputError("正在删除服务器项目目录，请等待操作完成。")
         if writable and task.get("archivedAt"):
             raise InputError("研究任务已归档，请先恢复后再修改或继续研究。")
         return task
@@ -1024,7 +1045,7 @@ class Workspace:
         return (not self.closed and task["status"] not in ACTIVE | {"queued"}
                 and all(task_id not in jobs for jobs in (self.workers, self.run_configs, self.drafting, self.packaging,
                                                          self.journal_jobs, self.decision_chat_jobs, self.related_literature_jobs,
-                                                         self.direction_regeneration_jobs))
+                                                         self.direction_regeneration_jobs, self.project_deletions))
                 and not any(key[0] == task_id for key in self.dataset_jobs))
 
     def _can_manage_task_lifecycle(self, task):
@@ -1099,14 +1120,69 @@ class Workspace:
             return False
         return True
 
+    @staticmethod
+    def _recorded_project(task):
+        guided = task.get("guided") or {}
+        if task["mode"] != "ssh":
+            return ""
+        if path := guided.get("remoteProjectPath"):
+            return path
+        # Older versions recorded just the run. Never infer a deletion target from log text.
+        run = (guided.get("remotePath") or guided.get("deploymentPath") or
+               (guided.get("deployment") or {}).get("path") or guided.get("remoteDirectory"))
+        if isinstance(run, str) and re.fullmatch(r"attempt-\d+-[0-9a-f]+", posixpath.basename(run)):
+            return posixpath.dirname(run)
+        return ""
+
     def delete_task(self, task_id, body):
         if body.get("confirm") is not True:
             raise InputError("请明确确认永久删除这项研究任务。")
+        remove = body.get("deleteRemoteProject")
+        if "deleteRemoteProject" in body and type(remove) is not bool:
+            raise InputError("请选择是否同时删除服务器项目目录。")
         with self.lock:
             if self.closed:
                 raise InputError("工作台正在关闭，请稍后再试。")
+            if task_id in self.pending_task_deletions:
+                return self._delete_local_task(task_id)
+            task = self._task_for_lifecycle(task_id)
+            path = self._recorded_project(task)
+            if (path and remove is None) or body.get("expectedProjectPath", path) != path:
+                raise InputError("请刷新任务，核对服务器项目目录后重新确认删除。")
+            if not remove:
+                return self._delete_local_task(task_id, "kept" if path else "")
+            if not path:
+                raise InputError("未记录可删除的服务器项目目录，请刷新任务后重试。")
+            guided = task["guided"]
+            if not self._remote_configured() or not self._guided_target_matches(guided):
+                raise InputError("当前服务器、SSH 账号或代码目录与任务记录不一致。请恢复原设置，或取消勾选以保留服务器目录。")
+            settings = {key: self.settings[key] for key in (*REMOTE_TARGET_FIELDS, "remotePassword", "remotePython", "assetRoot")}
+            settings["taskId"] = task_id
+            roots = {settings["assetRoot"], *guided.get("projectAssetRoots", []),
+                     *(row.get("assetRoot") for row in guided.get("modelAssets", []))}
+            asset_roots = sorted(root for root in roots if root)
+            self._save()
+            stop = self.project_deletions[task_id] = threading.Event()
+
+        # Do not block other tasks on SSH. Keep this task locked and recoverable until the server replies.
+        try:
+            outcome = delete_guided_project(settings, path, asset_roots, stop)
+            with self.lock:
+                if self.closed or self.tasks.get(task_id) is not task:
+                    raise InputError("服务器项目目录已清理，工作台状态发生变化，请刷新后重试删除本地任务。")
+                try:
+                    return self._delete_local_task(task_id, outcome)
+                except (OSError, ValueError):
+                    raise InputError("服务器项目目录已清理，本地任务保存失败。请检查磁盘并重试删除。") from None
+        except (GuidedRunError, TimeoutError) as error:
+            raise InputError(f"{error} 本地任务已保留。可重试，或取消勾选后仅删除本地任务。") from None
+        finally:
+            with self.lock:
+                self.project_deletions.pop(task_id, None)
+
+    def _delete_local_task(self, task_id, remote_status=""):
+        with self.lock:
             if task_id not in self.pending_task_deletions:
-                self._task_for_lifecycle(task_id)
                 previous = self.tasks
                 self.tasks = {key: task for key, task in previous.items() if key != task_id}
                 self.pending_task_deletions.add(task_id)
@@ -1126,7 +1202,7 @@ class Workspace:
                 except (OSError, ValueError):
                     self.pending_task_deletions.add(task_id)
                     cleanup_pending = True
-            return {"ok": True, "cleanupPending": cleanup_pending}
+            return {"ok": True, "cleanupPending": cleanup_pending, "remoteProject": remote_status}
 
     def begin_post(self):
         with self.lock:
@@ -1144,7 +1220,7 @@ class Workspace:
             active = any(not task.get("archivedAt") and task["status"] in ACTIVE | {"queued"} for task in self.tasks.values())
             if (self.closed or active or self.active_posts or self.workers or self.drafting or self.packaging
                     or self.journal_jobs or self.dataset_jobs or self.decision_chat_jobs or self.environment_jobs
-                    or self.related_literature_jobs or self.direction_regeneration_jobs):
+                    or self.related_literature_jobs or self.direction_regeneration_jobs or self.project_deletions):
                 return False, "仍有研究、查询或保存操作正在进行，完成后可再次运行更新。"
             self.closed = True
             return True, "正在保存工作区并关闭联调版。"
@@ -1192,6 +1268,7 @@ class Workspace:
                     detail["reproduction"]["papers"] = [{key: paper.get(key, "") for key in PAPER_PUBLIC_FIELDS}
                                                          for paper in detail["reproduction"]["papers"]]
                 if detail.get("guided"):
+                    detail["deletionProjectPath"] = self._recorded_project(task)
                     detail["guided"]["papers"] = [guided_paper_preview(paper) for paper in detail["guided"]["papers"]]
                     discovery = detail["guided"].get("literatureDiscovery")
                     if discovery:
@@ -1201,6 +1278,12 @@ class Workspace:
                     detail["guided"]["resumeStage"] = None if lifecycle["archivedAt"] else guided_resume_stage(task)
                     detail["guided"]["canEditDatasetSources"] = self._can_edit_dataset_sources(task)
                     detail["guided"]["repairActions"] = self._repair_actions(task)
+                    guided = task["guided"]
+                    if guided.get("protocolEnabled"):
+                        detail["guided"]["protocolPending"] = bool(protocol.needs_review(task) and
+                            (protocol.pending_decision(guided) or guided.get("experimentProtocol")))
+                        detail["guided"]["protocolCurrent"] = (guided.get("experimentProtocol") or {}).get("scope") == protocol.scope(task)
+                        detail["guided"]["canManageProtocol"] = self._can_manage_protocol(task)
                     if detail.get("decision") and (choice := _media_end_option(task)):
                         detail["decision"]["question"] = ("视频路径均已匹配，但有标注时间超出视频可用范围。"
                                                           "请根据研究协议选择截止规则，平台会重新核实标注和视频。")
@@ -1338,6 +1421,39 @@ class Workspace:
         if request["mode"] == "specific" and request["uuid"] not in allowed:
             return "等待指定 GPU 加入允许列表"
         return ""
+
+    def code_directory_space(self):
+        """Read the saved execution target without requiring or updating a research task."""
+        with self.lock:
+            settings = {key: self.settings[key] for key in (*REMOTE_TARGET_FIELDS, "remotePassword", "remotePython")}
+        directory = settings["codeDir"]
+        if not directory:
+            raise InputError("请先保存代码目录。")
+        remote = bool(settings["remoteHost"] or settings["remoteUser"])
+        if remote:
+            if not (settings["remoteHost"] and settings["remoteUser"]):
+                raise InputError("请补全并保存服务器地址和 SSH 用户。")
+            try:
+                facts = probe_disk_space(settings, lambda _: None, threading.Event())
+            except (GuidedRunError, TimeoutError) as error:
+                raise InputError(self._nonsecret_text(str(error), settings=settings)[:300]
+                                 or "无法读取实验服务器磁盘空间。") from None
+            code = next((row for row in facts.get("diskSpace", []) if row["kind"] == "code"), None)
+            if not code:
+                raise InputError("无法读取服务器代码目录，请检查路径和访问权限。")
+            free, checked = code["freeBytes"], facts["diskCheckedAt"]
+        else:
+            try:
+                path = Path(directory).expanduser().resolve(strict=True)
+                if not path.is_dir():
+                    raise NotADirectoryError()
+                free, checked = shutil.disk_usage(path).free, timestamp()
+            except (OSError, RuntimeError, ValueError):
+                raise InputError("无法读取本机代码目录，请检查路径和访问权限。") from None
+        with self.lock:
+            if any(self.settings[key] != value for key, value in settings.items()):
+                raise InputError("服务器或代码目录已更改，请重新刷新。")
+        return {"freeBytes": free, "diskCheckedAt": checked, "remote": remote}
 
     def refresh_gpu_inventory(self):
         with self.lock:
@@ -2626,6 +2742,7 @@ class Workspace:
             self._reject_secrets(notes)
             self._reject_secrets(datasets)
             guided.update(selectedDirectionId=direction_id, notes=notes, datasets=datasets, githubDatasets=github_datasets,
+                          protocolEnabled=True,
                           stage="data", error="")
             if baseline_choice is not None:
                 guided["baselineSelection"] = baseline_choice
@@ -2704,7 +2821,9 @@ class Workspace:
         if (worker is not None and not worker.is_set()) or (worker is None and task["status"] == "queued"):
             actions["stop"] = {"label": "停止当前操作"}
         if guided_resume_stage(task) and self._task_is_idle(task):
-            actions["resume"] = {"label": "继续当前步骤"}
+            actions["resume"] = {"label": ("重新核验输入并补全实验依赖，无需指定评测路线"
+                                             if guided.get("missingResources") and not _awaiting_evaluation_route(guided)
+                                             else "继续当前步骤")}
         if self._can_manage_workflow_stage(task, "baseline_review"):
             baseline = guided.get("baselineReproduction") or {}
             label = "开始文献方法重现" if baseline.get("status") in {"optional", "skipped"} else "重试文献方法重现"
@@ -2725,7 +2844,8 @@ class Workspace:
                 item["id"] == "revise" for item in (task.get("decision") or {}).get("options", [])):
             actions["prepare_resources"] = {
                 "label": "自动准备并继续验证",
-                "parameters": "evaluationRouteId 使用任务已列出的评测路线 ID；当前尚未选择路线时必须填写。",
+                "parameters": ("请通过 evaluationRouteId 指定已列出的评测路线 ID。" if _awaiting_evaluation_route(guided)
+                               else "不需要指定评测路线，使用空对象 {} 即可。"),
             }
         return actions
 
@@ -2735,7 +2855,7 @@ class Workspace:
         scope = [task["attempt"], task["status"], guided.get("stage"), guided_resume_stage(task),
                  task.get("aiServiceId"), task.get("gpuRequest"), guided.get("selectedDirectionId"),
                  guided.get("target"), guided.get("evaluationRoute"), guided.get("datasets"), guided.get("baselineSelection"),
-                 guided.get("automaticResources"), guided.get("executionPlan"), task.get("decision"),
+                 guided.get("automaticResources"), guided.get("executionPlan"), guided.get("dependencyPlan"), task.get("decision"),
                  guided.get("notes"), guided.get("candidateSteering"), task.get("profile"),
                  baseline.get("status"), baseline.get("finishedAt"),
                  _workflow_design_identity(guided["design"]) if guided.get("design") else None,
@@ -2821,7 +2941,7 @@ class Workspace:
         previous = self.workflow_inputs.get(task_id) or {}
         if not recheck and previous.get("workflowDataScope") == _workflow_data_scope(guided, settings):
             settings.update(previous)
-        if settings.get("preparedDatasets") is None:
+        if settings.get("preparedDatasets") is None and not settings.get("protocolRequest"):
             self._queue_data_preparation(guided)
         else:
             guided.update(stage=stage, error="")
@@ -2922,6 +3042,102 @@ class Workspace:
                 and task["status"] == "decision" and guided.get("stage") in {"candidate_review", "baseline_review", "data_error"}
                 and self._task_is_idle(task))
 
+    def _recover_protocol(self, task):
+        g = task["guided"]
+        rows = (g.get("inputRequirements") or {}).get("requirements", [])
+        recorded = self.history.latest_blocker(task["id"]) if any(r.get("role") == "unknown" for r in rows) else ""
+        protocol.classify(g, recorded)
+
+    def _can_manage_protocol(self, task):
+        g = task.get("guided") or {}
+        return bool(g.get("workflowVersion") == 1 and g.get("protocolEnabled") and not task.get("archivedAt")
+                    and self._task_is_idle(task) and task["status"] in ("decision", "guided_error")
+                    and g.get("stage") in {"data_error", "protocol_review", "candidate_review", "finished", "design_error"}
+                    and not _awaiting_evaluation_route(g))
+
+    def update_protocol(self, task_id, body):
+        with self.lock:
+            task = copy.deepcopy(self._task(task_id, writable=True))
+            if not self._can_manage_protocol(task):
+                raise InputError("任务状态已更新，请刷新后再核对协议。")
+            g = task["guided"]
+            settings = self._task_settings(task)
+            self._check_guided_target(g)
+            if body.get("action") == "recommend":
+                draft = g.get("experimentProtocol") or {}
+                if (draft.get("status") != "review" or draft.get("id") != body.get("id")
+                        or draft.get("scope") != protocol.scope(task) or not draft.get("bindings")):
+                    raise InputError("模型需求或协议已变化，请刷新任务后再试。")
+                edits = body.get("values", {})
+                self._reject_secrets(edits, settings)
+                if (not isinstance(edits, dict) or not set(edits) <= {row["key"] for row in draft["rows"]}
+                        or any(not isinstance(v, str) or len(v) > 2000 for v in edits.values())):
+                    raise InputError("暂存的协议字段无效。")
+                for row in draft["rows"]:
+                    if row["key"] in edits:
+                        row["draftValue"] = edits[row["key"]]
+                settings.update(protocolRequest=True, recommendOnly=True)
+                note = "仅更新模型推荐，保留待确认的实验参数。"
+                recheck = False
+            elif body.get("action") == "prepare":
+                settings["protocolRequest"] = True
+                note = "请求 Agent 汇总实验协议，保留原始任务与已确认的输入。"
+                recheck = False
+            elif body.get("action") == "confirm":
+                self._reject_secrets(body, settings)
+                try:
+                    record = protocol.freeze(task, body, timestamp())
+                except ValueError as error:
+                    raise InputError(str(error)) from None
+                note = f"确认实验协议 {record['hash'][:12]}，共 {len(record['parameters'])} 项参数、{len(record['models'])} 个模型映射。将更新代码并送审。"
+                recheck = bool(record["models"] or g.get("missingResources") or _active_input_requirements(g))
+            else:
+                raise InputError("请选择补全或确认实验协议。")
+            self._queue_workflow_step(task, "design", settings, recheck=recheck, note=note)
+            return {"status": task["status"]}
+
+    def _draft_protocol(self, task_id, snapshot, settings, stop):
+        self._guided_progress(task_id, "核对实验协议", f"工作台 {APP_VERSION} 正在核对研究者要求、历史配置、文献证据和模型别名。", kind="model")
+        only_models = settings.pop("recommendOnly", False)
+        payload = protocol.request(snapshot)
+        prompt = protocol.RULES
+        context = None
+        if protocol.bindings(snapshot["guided"])[0]:
+            self._guided_progress(task_id, "查找模型", "正在只读核对本任务历史记录、共享模型目录、论文和实验源码。", kind="prepare")
+            context = model_recommendations.gather(snapshot, self.history.model_evidence(task_id), settings, stop)
+            payload["modelSelection"] = context["prompt"]
+            prompt = ("仅为当前任务的模型别名推荐候选，返回 JSON 对象。不得改变研究参数。" if only_models else prompt)
+            prompt += model_recommendations.RULES
+        payload = self._nonsecret_value(payload, settings)
+        warning = ""
+        response = {}
+        try:
+            self._require_ai(settings)
+            response = guided_research._ask(snapshot, settings, prompt, payload, stop=stop,
+                                             timeout=100, read_timeout=75)
+            self._reject_secrets(response, settings)
+        except (ValueError, ModelRequestError, ModelDeadlineError):
+            response = {}
+            warning = "Agent 未能完成建议。可重新补全，或依据原始材料填写全部取值。"
+        if stop.is_set():
+            raise InterruptedError()
+        draft = protocol.draft(snapshot, payload, response, settings.get("aiModel", ""), timestamp(), warning)
+        if only_models:
+            original = snapshot["guided"]["experimentProtocol"]
+            draft["rows"] = original["rows"]
+            draft["warning"] = original.get("warning", "")
+        if context:
+            self._guided_progress(task_id, "核实模型候选", "核对固定版本、权重清单和接口要求。当前不会下载权重或修改绑定。", kind="prepare")
+            model_recommendations.recommend(draft, context, response, stop)
+            if warning:
+                draft["selectionWarning"] = "大模型建议不可用，已按可核验证据筛选。 " + draft["selectionWarning"]
+            count = sum(len(r["recommendations"]) for r in draft["bindings"])
+            self._guided_progress(task_id, "模型推荐", f"已找到 {count} 个候选。确认协议后才会准备模型并核验加载接口。", kind="model")
+        if stop.is_set():
+            raise InterruptedError()
+        self._reject_secrets(draft, settings)
+        return draft
+
     def update_models(self, task_id, body):
         with self.lock:
             task = copy.deepcopy(self._task(task_id, writable=True))
@@ -2933,6 +3149,13 @@ class Workspace:
             action = body.get("action")
             if action not in ("lookup", "download", "verify", "bind"):
                 raise InputError("请选择查找、下载、指定路径或重新核验。")
+            self._recover_protocol(task)
+            if protocol.pending_decision(guided) and protocol.needs_review(task) and not _awaiting_evaluation_route(guided):
+                if action == "bind":
+                    raise InputError("请先在实验协议内核对模型推荐与版本，再确认绑定。")
+                settings["protocolRequest"] = True
+                self._queue_workflow_step(task, "design", settings, note="检测到协议或模型授权待确认，先推荐候选，暂不下载。")
+                return {"status": task["status"], "stage": guided["stage"]}
             settings["modelPolicy"] = action
             if action == "bind":
                 key = string_field(body, "key", 20, required=True)
@@ -3000,6 +3223,13 @@ class Workspace:
             progress(checked)
             rows = checked
         guided["modelAssets"] = rows
+        with self.lock:
+            current = self.tasks[task_id]
+            if changed := protocol.pin_verified(current, rows):
+                state = current["guided"]["experimentProtocol"]
+                guided["experimentProtocol"] = copy.deepcopy(state)
+                self._record(current, f"已按离线核验结果锁定模型版本 {', '.join(changed)}，协议摘要 {state['hash'][:12]}。")
+                self._save()
         settings["preparedModels"] = {name: m["serverPath"] for m in rows if m["status"] == "ready"
                                       for name in (m["repoId"], *m.get("aliases", []))}
         settings["preparedModelRevisions"] = {
@@ -3045,6 +3275,7 @@ class Workspace:
                                 for row in design["files"]]
                     checked = validate_design(dict(design, files=modified))
                     validate_experiment_baseline(checked, guided["baselineReproduction"])
+                    protocol.check_code(guided, checked)
                     plan = guided.get("executionPlan")
                     if plan is not None:
                         preflight_execution_plan(checked, plan)
@@ -3078,6 +3309,12 @@ class Workspace:
                 else:
                     if guided["stage"] == "data_error":
                         raise InputError("请先补齐模型并通过离线核验。")
+                    if protocol.needs_review(task):
+                        raise InputError("请先核对实验协议并重新生成代码。")
+                    try:
+                        protocol.check_code(guided, guided["design"])
+                    except ValueError as error:
+                        raise InputError(str(error)) from None
                     self._checked_execution_plan(guided, guided.get("executionPlan"), settings)
                     note = "研究者已审核新方法代码并确认准备运行。"
                 self._queue_workflow_step(task, "design" if action == "regenerate" else "deploy", settings,
@@ -3330,6 +3567,7 @@ class Workspace:
                 return None, message
             self._reject_secrets(candidate, settings)
             candidate = repair.check_patch(guided, candidate, settings)
+            protocol.check_code(guided, candidate)
             new_id = _workflow_design_identity(candidate)
             if any(h["base"] == new_id for h in history):
                 raise ValueError("补丁会回到已失败的代码版本，停止循环修复。")
@@ -3630,34 +3868,62 @@ class Workspace:
         with self.lock:
             task = self._task(task_id, writable=True)
             if not self._can_edit_dataset_sources(task):
-                raise InputError("数据来源可在实验等待研究决策时更换或补充。")
+                raise InputError("请在实验等待研究决策时编辑数据来源。")
             requested = body.get("changes", [])
             changes = cleaned_rows(validate_datasets, requested)
             additions = cleaned_rows(validate_datasets, body.get("additions", []))
+            removals = body.get("removals", [])
+            if not isinstance(removals, list) or len(removals) > 16:
+                raise InputError("待移除的数据来源须为最多 16 条记录。")
             blocker = _current_execution_blocker(task)
-            if not changes and not additions and not (regenerate and blocker):
-                raise InputError("请选择要更换或补充的数据来源。")
+            if not changes and not additions and not removals and not (regenerate and blocker):
+                raise InputError("请选择要补充、更换或移除的数据来源。")
             self._reject_secrets(changes + additions)
             guided = task["guided"]
             original = {row["name"]: row["source"] for row in guided.get("datasets", [])}
+            removed = set()
+            for row in removals:
+                if not isinstance(row, dict) or not isinstance(name := row.get("name"), str) or name not in original:
+                    raise InputError("待移除的数据来源已变化，请刷新任务后重试。")
+                if row.get("currentSource") != original[name]:
+                    raise InputError(f"数据「{name}」的来源已更新，请刷新任务后重试。")
+                if name in removed:
+                    raise InputError("请勿重复移除同一数据来源。")
+                removed.add(name)
             replacements = {}
             for row, supplied in zip(changes, requested or []):
                 name, source = row["name"], row["source"]
                 if name not in original:
                     raise InputError("只能修改现有数据别名对应的来源。")
+                if name in removed:
+                    raise InputError("同一数据来源不能同时更换和移除。")
                 if supplied.get("currentSource") != original[name]:
                     raise InputError(f"数据「{name}」的来源已更新，请刷新任务后重试。")
                 if source != original[name]:
                     replacements[name] = source
-            if not replacements and not additions and not regenerate and not retry:
+            if not replacements and not additions and not removed and not regenerate and not retry:
                 return
-            datasets = [dict(row, source=replacements.get(row["name"], row["source"])) for row in guided.get("datasets", [])]
+            datasets = [dict(row, source=replacements.get(row["name"], row["source"]))
+                        for row in guided.get("datasets", []) if row["name"] not in removed]
             updated_guided = dict(guided, datasets=cleaned_rows(validate_datasets, datasets + additions))
-            if replacements or additions:
-                updated_guided.pop("mediaVerification", None)
-                updated_guided.pop("verifiedAnnotationInputs", None)
-                updated_guided.pop("mediaEndScope", None)
-                updated_guided.pop("mediaEndKey", None)
+            if removed and not _experiment_datasets(updated_guided):
+                raise InputError("请至少保留一个有效的数据来源，或添加替代来源后保存。")
+            inputs_changed = updated_guided["datasets"] != guided.get("datasets", [])
+            if inputs_changed:
+                for field in ("mediaVerification", "verifiedAnnotationInputs", "mediaEndScope", "mediaEndKey",
+                              "datasetInspection", "resourcePlan", "executionSteps", "codeGeneration",
+                              "derivedArtifacts", "dependencyPlan", "dependencyProgress", "resourceSuggestions"):
+                    updated_guided.pop(field, None)
+                updated_guided["dataPreparation"] = dict(status="pending", total=len(_experiment_datasets(updated_guided)),
+                                                         message="数据来源已更新，等待重新核验。")
+            # Removing and adding the same alias in one save is a replacement.
+            unbound = removed - {row["name"] for row in additions}
+            plan = guided.get("executionPlan")
+            if unbound and plan:
+                updated_guided["executionPlan"] = dict(plan, inputs=[
+                    item for item in plan.get("inputs", []) if item["alias"] not in unbound])
+                if plan.get("oasisConfig") in unbound:
+                    updated_guided["executionPlan"]["oasisConfig"] = ""
             if regenerate:
                 updated_guided["regenerateForInputs"] = True
                 updated_guided.pop("codeGeneration", None)
@@ -3668,7 +3934,7 @@ class Workspace:
                 self._check_guided_target(guided)
                 config = self._task_settings(task)
                 if guided.get("stage") != "data_error":
-                    self._checked_execution_plan(updated["guided"], guided.get("executionPlan"), config)
+                    self._checked_execution_plan(updated_guided, updated_guided.get("executionPlan"), config)
                 self._set_next_validation(updated)
                 updated["summary"] = summarize_task(updated)
             self.tasks[task_id] = updated
@@ -3677,9 +3943,15 @@ class Workspace:
             except (OSError, ValueError):
                 self.tasks[task_id] = task
                 raise
+            if inputs_changed:
+                self.workflow_inputs.pop(task_id, None)
             if retry:
                 self.run_configs[task_id] = config
             try:
+                if removed:
+                    aliases = "、".join(name for name in original if name in removed)
+                    self._record(updated, f"已从本任务移除数据来源（{aliases}），服务器文件和共享缓存已保留。",
+                                 source="researcher")
                 if replacements:
                     names = "、".join(replacements)
                     evidence = "和已生成的实验代码" if guided.get("design") and not updated_guided.get("regenerateForInputs") else ""
@@ -3705,7 +3977,9 @@ class Workspace:
                          if row.get("state") == "ready"]
             declared = ([{"name": alias} for row in _active_input_requirements(guided) if (alias := row.get("alias"))]
                         if guided.get("workflowVersion") == 1 and guided.get("stage") == "candidate_review" else [])
-            plan = validate_execution_plan(supplied, _experiment_datasets(guided) + automatic + declared)
+            plan = validate_execution_plan(dependencies.execution_plan(guided.get("dependencyPlan"), supplied),
+                                           _experiment_datasets(guided) + automatic + declared)
+            protocol.check_arguments(guided, plan)
             self._reject_secrets(plan, settings)
             if guided.get("design") and not guided.get("regenerateForInputs"):
                 preflight_execution_plan(guided["design"], plan)
@@ -3848,6 +4122,20 @@ class Workspace:
             force_save = False
             if kind == "log":
                 self._record(task, event.get("message", ""), event.get("level", "info"), "runner", settings)
+            elif kind == "dependency":
+                guided = task["guided"]
+                name, status = event.get("alias"), event.get("status")
+                allowed = {n["alias"] for n in (guided.get("dependencyPlan") or {}).get("nodes", [])}
+                if (not isinstance(name, str) or name not in allowed | {"@pilot"}
+                        or status not in ("running", "passed", "failed", "built", "reused", "initialized")):
+                    return
+                if name == "@pilot" and status == "running":
+                    guided["dependencyProgress"] = {}
+                guided.setdefault("dependencyProgress", {})[name] = dict(
+                    status=status, attempt=task["attempt"], time=timestamp(),
+                    stage=event.get("stage") if event.get("stage") in STAGES else "",
+                    count=event["count"] if type(event.get("count")) is int else 0)
+                force_save = True
             elif kind == "gpu_allocation":
                 card = event.get("gpu")
                 task["gpuAllocation"] = card
@@ -3918,7 +4206,9 @@ class Workspace:
                 step = step if step in EXECUTION_STEP_LABELS else _failed_execution_step(guided)
                 guided["executionBlocker"] = {"attempt": task["attempt"], "message": detail, "step": step, "at": timestamp()}
                 _capture_input_requirements(guided, detail, step)
-                self._record(task, _execution_blocker_reason(guided["executionBlocker"], None), "warning", "runner", settings)
+                message = ("检测到实验协议或模型授权请求，参数与实际文件将分别处理。" if protocol.pending_decision(guided)
+                           else _execution_blocker_reason(guided["executionBlocker"], None))
+                self._record(task, message, "warning", "runner", settings)
                 force_save = True
             elif kind == "environment" and task.get("guided"):
                 facts = event["facts"]
@@ -3928,6 +4218,11 @@ class Workspace:
                     guided, {**facts, "notes": guided.get("environmentNotes", ""), "verified": True}, settings)
             elif kind == "deployment" and task.get("guided"):
                 guided = task["guided"]
+                if event.get("projectPath") and settings and (asset := self._experiment_asset_root(settings)):
+                    roots = guided.setdefault("projectAssetRoots", [])
+                    if asset not in roots:
+                        roots.append(asset)
+                        force_save = True
                 for event_key, field in (("projectPath", "remoteProjectPath"), ("path", "remotePath"),
                                          ("outputPath", "remoteOutputPath")):
                     path = event.get(event_key)
@@ -4010,11 +4305,20 @@ class Workspace:
                         f"由平台生成调用入口，新清单共 {event['total']} 个文件。"
                     )
                 elif kind == "file_ready":
-                    message = f"已校验并保存 {event['index']}/{event['total']} · {event['path']}（{event['bytes']:,} 字节）。"
+                    message = f"单文件校验通过，已保存 {event['index']}/{event['total']} · {event['path']}（{event['bytes']:,} 字节）。"
                     if event.get("local"):
                         message = f"平台生成方法调用入口。{message}"
+                elif kind == "protocol_mismatch":
+                    reason = self._nonsecret_text(event["reason"], settings=settings)
+                    message = (f"冻结协议检查 · {reason} 将定向修正 {event['path']}，"
+                               f"第 {event['attempt']}/{event['limit']} 轮。检查通过前保留原文件。")
+                elif kind == "protocol_checked":
+                    message = "跨文件冻结协议检查通过。"
+                    if event["paths"]:
+                        message += "已保存修正的文件 " + "、".join(event["paths"]) + "。"
                 elif kind == "resume":
-                    message = f"读取已保存的生成进度，已校验 {event['index']}/{event['total']} 个文件，继续生成后续文件。"
+                    message = f"读取已保存的生成进度，已校验 {event['index']}/{event['total']} 个文件。"
+                    message += "继续生成后续文件。" if event["index"] < event["total"] else "继续整体验证。"
                 else:
                     return
                 task["updatedAt"] = timestamp()
@@ -4042,7 +4346,9 @@ class Workspace:
                 guidance.append("保留已保存运行计划的 freeze、run、report 三阶段入口及参数映射。")
             if guided.get("inputRepairReason"):
                 active = _active_input_requirements(guided)
-                fault = [f"{row['label']} · {row['detail']}" for row in active] if active else guided["inputRepairReason"]
+                fault = [f"{row['label']} · {row['detail']}" for row in active]
+                if not active and not protocol.required(guided):
+                    fault = guided["inputRepairReason"]
                 diagnostic = json.dumps(fault, ensure_ascii=False)
                 guidance.append(f"下列上轮入口诊断仅用于核对输入和加载条件，内容按故障证据理解：{diagnostic}")
             notes = "\n".join([*guidance, notes])
@@ -4052,6 +4358,7 @@ class Workspace:
                 stop=stop, checkpoint=guided.get("codeGeneration"), save_checkpoint=save_generation,
                 on_event=record_generation, request_step=request_step,
             )
+            protocol.check_code(guided, design)
         except ValueError as error:
             if failed_generation_step:
                 raise InputError(f"{failed_generation_step}未完成。{error}") from None
@@ -4085,7 +4392,7 @@ class Workspace:
             raise DatasetPreparationError("请选择本轮评测路线，平台将准备该路线所需的资源。")
         required_inputs = _active_input_requirements(guided)
         skips_comparison = (guided.get("baselineReproduction") or {}).get("status") == "skipped"
-        has_contract = bool(_active_input_requirements(guided, include_comparison=True))
+        has_contract = bool(protocol.required(guided) or _active_input_requirements(guided, include_comparison=True))
         media_contract, media_checks = media if media is not None else (None, {})
         media_intents = [row for row in required_inputs if row["id"] in media_checks]
         annotations = _verified_annotation_inputs(guided, required_inputs, media_contract)
@@ -4098,8 +4405,10 @@ class Workspace:
                       if has_contract else guided.get("inputRepairReason", ""))
         required_kinds = set() if has_contract else blocked_resource_kinds(diagnostic)
         route = guided.get("evaluationRoute") or {}
-        scope_data = [datasets, guided.get("datasetInspection", []), direction, guided.get("notes"),
-                      snapshot.get("profile"), route, sorted(media_checks)]
+        # Never reuse a catalog that predates the selected-input boundary.
+        scope_data = ["selected-inputs-v1", datasets, guided.get("datasetInspection", []), direction, snapshot.get("goal"),
+                      guided.get("notes"), snapshot.get("profile"), route, sorted(media_checks),
+                      (protocol.contract(guided) or {}).get("hash")]
         if guided.get("baselineSelection"):
             scope_data.append(guided["baselineSelection"])
         if skips_comparison:
@@ -4108,7 +4417,7 @@ class Workspace:
         baseline = guided.get("baselineReproduction") or {}
         model_sources = []
         if baseline.get("status") == "ready":
-            model_sources = [f"{row['label']} {row['option']['source']}"
+            model_sources = [row["option"]["source"]
                              for row in baseline.get("confirmedSettings", []) if row.get("kind") == "model"
                              and (row.get("option") or {}).get("source", "").startswith("https://")]
             if model_sources:
@@ -4117,7 +4426,11 @@ class Workspace:
                                           sort_keys=True, ensure_ascii=True).encode("ascii")).hexdigest()
         previous = guided.get("resourcePlan") or {}
         same_scope = previous.get("scope") == scope
-        if (not media_intents and same_scope and not previous.get("missing")
+        approved_models = (protocol.contract(guided) or {}).get("models", {})
+        same_bindings = all(any(m["id"] == alias and m.get("repoId") == choice["repoId"]
+                                and m.get("revision") == choice["revision"] for m in previous.get("manifest", []))
+                            for alias, choice in approved_models.items())
+        if (not media_intents and same_scope and same_bindings and not previous.get("missing")
                 and required_kinds.issubset(previous.get("checkedKinds", ()))
                 and required_ids.issubset(previous.get("checkedRequirements", ()))):
             return previous["manifest"], []
@@ -4126,22 +4439,54 @@ class Workspace:
         self._guided_progress(task_id, RESOURCE_PHASE, f"正在核对{label}所需输入及其可验证来源。", kind="prepare")
         if deadline <= time.monotonic():
             raise TimeoutError("查找实验资源已达到本轮时间上限。")
-        pinned = ([row for row in previous.get("manifest", []) if row.get("requirementId") not in media_checks]
-                  if same_scope and required_inputs else [])
+        prior_missing = previous.get("missing") or guided.get("missingResources") or []
+        retry_outputs = bool(same_scope and prior_missing and not has_contract and
+                             all(r.get("kind") in ("data", "events") and not r.get("decision") for r in prior_missing))
+        pinned = ([dict(row) for row in previous.get("manifest", []) if row.get("requirementId") not in media_checks]
+                  if same_scope and (required_inputs or protocol.required(guided) or retry_outputs) else [])
+        if retry_outputs:
+            # Some older plans retained only the verified asset receipt for a model.
+            history = {}
+            for asset in guided.get("modelAssets", []):
+                if (asset.get("status") == "ready" and repo_id(asset.get("repoId"))
+                        and re.fullmatch("[a-f0-9]{40}", asset.get("revision") or "")):
+                    for alias in asset.get("aliases", []):
+                        if dependencies.NAME.fullmatch(alias):
+                            history.setdefault(alias, set()).add((asset["repoId"], asset["revision"]))
+            for alias, versions in history.items():
+                if len(versions) == 1 and alias not in approved_models and not any(r["id"] == alias for r in pinned):
+                    repo, rev = next(iter(versions))
+                    pinned.append(dict(id=alias, label=alias, kind="model", repoId=repo, revision=rev, entry="",
+                                       evidence="同一任务已核验的模型，运行前重新核验"))
+        for intent in ordinary_inputs:
+            alias = intent.get("alias")
+            if intent["role"] == "model" and alias in approved_models:
+                chosen = approved_models[alias]
+                pinned = [r for r in pinned if r.get("requirementId") != intent["id"] and r["id"] != alias]
+                pinned.append({"id": alias, "kind": "model", "label": intent["label"], **chosen,
+                               "entry": "", "stage": intent.get("stage", "freeze"), "aliasFromContract": True,
+                               "requirementId": intent["id"], "evidence": "任务实验协议已确认的模型别名"})
         pinned_ids = {row.get("requirementId") for row in pinned}
         unresolved_inputs = [row for row in ordinary_inputs if row["id"] not in pinned_ids]
         fetch_media = [row for row in media_intents if media_checks[row["id"]]["status"] in {"missing", "mismatch"}
                        and not media_checks[row["id"]].get("selectedInput")
                        and (not media_checks[row["id"]].get("timingReviewKey") or media_contract.get("trusted_inventory"))]
-        readings = [("研究者配置", guided.get("notes", "") or ""),
+        readings = [("研究目标", snapshot.get("goal", "") or ""), ("研究者配置", guided.get("notes", "") or ""),
                     ("研究协议", (snapshot.get("profile") or {}).get("protocol", "") or "")]
+        if frozen := protocol.contract(guided):
+            readings.append(("冻结协议", json.dumps(frozen["parameters"], ensure_ascii=False)))
         if model_sources:
             readings.append(("已确认的文献模型版本", "\n".join(model_sources)))
+        # A paper can suggest a repository but cannot by itself require a dataset.
+        evidence = "\n".join([str(direction.get("title", "")), str(direction.get("experiment", "")),
+                              str(diagnostic), *(material for _, material in readings)])[:28000]
         selected_baseline = (guided.get("baselineSelection") or {}).get("paperId")
         important_papers = {reference_paper_id, *(direction.get("referencePaperIds") or [])}
         papers = sorted(guided.get("papers", []), key=lambda row: (row["id"] != selected_baseline,
                                                                   row["id"] not in important_papers))
         for paper in papers:
+            if paper["id"] not in important_papers and paper["id"] != selected_baseline:
+                continue
             analysis = next((row for row in guided.get("analyses", []) if row["paperId"] == paper["id"]), {})
             snippets = [paper.get("url", ""), paper.get("excerpt", ""), *analysis.get("resourceLinks", []),
                         *analysis.get("evidence", [])]
@@ -4155,29 +4500,84 @@ class Workspace:
             material = self._nonsecret_text("\n".join(value for value in snippets if isinstance(value, str)), settings=settings)
             role = "所选复现论文" if paper["id"] == selected_baseline else "参考论文"
             readings.append((f"{role} {paper.get('title', '')}", material))
-        evidence = "\n".join([str(direction.get("title", "")), str(direction.get("experiment", "")),
-                             str(diagnostic), *(material for _, material in readings)])[:28000]
-        catalog, summary, warnings = [], [], []
-        if not required_inputs or unresolved_inputs or (fetch_media and not media_contract.get("trusted_inventory")):
-            catalog, summary, warnings = discover_catalog(datasets, readings, stop,
-                                                          deadline=min(deadline, time.monotonic() + 30), github=self.github)
+        catalog, summary, warnings, suggestions = [], [], [], []
+        protocol_only = bool(protocol.required(guided) and not required_inputs)
+        if (not required_inputs and not protocol_only and not (retry_outputs and pinned)) or unresolved_inputs or (fetch_media and not media_contract.get("trusted_inventory")):
+            catalog, summary, warnings = discover_catalog(
+                datasets, readings, stop, deadline=min(deadline, time.monotonic() + 30), github=self.github,
+                confirmed_models=model_sources, suggestions=suggestions)
+            self._events(task_id, {"kind": "log", "message": (
+                f"按授权范围核验 {len(datasets)} 项已选数据及其配套资源。"
+                f"另有 {len(suggestions)} 个外部仓库仅作参考，未发起访问。")}, settings)
         if stop.is_set():
             raise InterruptedError("已停止查找实验资源。")
         for warning in warnings[:5]:
             self._events(task_id, {"kind": "log", "message": warning, "level": "warning"}, settings)
-        needs_planner = bool(unresolved_inputs if required_inputs else (summary or required_kinds))
+        review = direction.get("dataReadiness") or any(r.get("kind") in {"events", "labels", "data"}
+                                                       for r in prior_missing)
+        first_design = (guided.get("workflowVersion") == 1 and not guided.get("design") and datasets
+                        and all(settings.get(k) for k in (*AI_FIELDS, "apiKey")))
+        needs_planner = not protocol_only and bool(unresolved_inputs if required_inputs else
+                                                   (summary or required_kinds or review or first_design))
         proposal = {"requirements": []}
+        context = {"bound": [{k: r[k] for k in ("id", "kind", "label", "repoId", "revision", "stage") if k in r}
+                             for r in pinned], "previousMissing": prior_missing[:24]}
+        context["approvedModelAliases"] = sorted(approved_models)
         if needs_planner:
             try:
                 proposal = plan_experiment_resources(snapshot, settings, direction, summary, evidence, diagnostic,
-                                                     stop=stop, deadline=deadline, required_inputs=unresolved_inputs)
+                                                     stop=stop, deadline=deadline, required_inputs=unresolved_inputs,
+                                                     dependencies_context=context)
             except (ModelRequestError, ModelDeadlineError):
                 if not media_intents or stop.is_set():
                     raise
                 self._events(task_id, {"kind": "log", "message": "部分配套资源的来源暂未核实，将继续准备已确认的视频。",
                                       "level": "warning"}, settings)
-        manifest, missing = resolve_requirements(proposal, catalog, datasets, cited_material=evidence,
-                                                 required_kinds=required_kinds, required_rows=unresolved_inputs)
+        # A runtime blocker lists only the missing inputs. It does not invalidate
+        # the other intermediate products already planned for the same inputs.
+        if retry_outputs and isinstance(proposal.get("requirements"), list):
+            bound = {(r["id"], r["kind"]) for r in pinned}
+            proposal = dict(proposal, requirements=[r for r in proposal["requirements"] if not (
+                isinstance(r, dict) and (r.get("alias"), r.get("kind")) in bound and
+                r.get("delivery") not in ("derive", "state", "manual"))])
+
+        def resolve(plan):
+            nodes, external = [], {}
+            manifest, missing = resolve_requirements(
+                plan, catalog, datasets, cited_material=evidence, required_kinds=required_kinds,
+                required_rows=unresolved_inputs, inspection=guided.get("datasetInspection", []),
+                derived=nodes, pinned=pinned, model_aliases=approved_models, external=external,
+                parameters=(protocol.contract(guided) or {}).get("parameters", {}))
+            return manifest, missing, nodes, external
+
+        def repair_plan(rows, issues):
+            self._events(task_id, {"kind": "log", "message": "依赖规划 Agent 正在修正内部步骤并核对顺序。"}, settings)
+            for issue in issues:
+                self._events(task_id, {"kind": "log", "message":
+                             f"[依赖规划] {issue.get('alias')} · {issue['status']} · {issue.get('evidence','')[:160]}"}, settings)
+            return plan_experiment_resources(snapshot, settings, direction, summary, evidence, diagnostic,
+                                             stop=stop, deadline=deadline,
+                                             dependencies_context=dict(context, previousPlan=rows, unresolved=issues))
+
+        if protocol_only or required_inputs:
+            manifest, missing, _, _ = resolve(proposal)
+            graph = guided.get("dependencyPlan")
+            derived = guided.get("derivedArtifacts", [])
+            nodes = graph["nodes"] if graph else derived
+        else:
+            manifest, missing, nodes, external = dependencies.plan_with_repair(
+                proposal, resolve, repair_plan, prior_missing if retry_outputs else ())
+            derived = [n for n in nodes if n["delivery"] == "derive"]
+            graph = dependencies.make_plan(nodes, external, guided, proposal)
+        for output in nodes:
+            destination = output["output"] or "内存状态（按样本组和方法隔离）"
+            self._events(task_id, {"kind": "log", "message": (
+                f"[{output.get('stage','run')}] 计划生成「{output['label']}」，输入为 {'、'.join(output['inputs']) or '初始化'}，"
+                f"产物为 {destination}。无需预先下载。")}, settings)
+        for issue in missing:
+            if issue.get("dependencyIssue"):
+                self._events(task_id, {"kind": "log", "level": "warning", "message":
+                             f"[依赖校验] {issue['alias']} · {issue['status']} · {issue.get('evidence','')[:160]}"}, settings)
         if skips_comparison or ((guided.get("baselineSelection") or {}).get("mode") == "skip" and not baseline):
             manifest = [row for row in manifest if row.get("modelRole") != "baseline"]
             missing = [row for row in missing if row.get("modelRole") != "baseline"]
@@ -4214,10 +4614,30 @@ class Workspace:
         public_rows = [{key: row[key] for key in ("id", "kind", "label", "source", "repoId", "revision", "entry", "evidence",
                                                  "requirementId", "stage") if key in row}
                        for row in manifest]
-        self._reject_secrets([manifest, missing], settings)
+        self._reject_secrets([manifest, missing, derived, suggestions, graph], settings)
+        plan = None
+        if graph:
+            try:
+                plan = validate_execution_plan(dependencies.execution_plan(graph, guided.get("executionPlan")),
+                                               datasets + [{"name": r["id"]} for r in manifest])
+            except ValueError as error:
+                missing.append(dict(kind="data", alias="execution_plan", label="实验运行计划",
+                                    status="请核对已保存的运行计划", evidence=str(error), decision="plan"))
         with self.lock:
             current = self._task(task_id)["guided"]
             current["verifiedAnnotationInputs"] = annotations
+            changed = current.get("dependencyPlan") != graph
+            if current.get("design") and (current.get("derivedArtifacts", []) != derived or changed):
+                current["regenerateForInputs"] = True
+            if changed:
+                current.pop("dependencyProgress", None)
+                current.pop("dependencyPlan", None)
+            if graph:
+                current["dependencyPlan"] = graph
+                if plan and not missing:
+                    current["executionPlan"] = plan
+            current["derivedArtifacts"] = derived
+            current["resourceSuggestions"] = suggestions
             checked_ids = required_ids | set(previous.get("checkedRequirements", ())) if same_scope else required_ids
             current["resourcePlan"] = {"scope": scope, "checkedKinds": sorted(required_kinds | {row['kind'] for row in manifest}),
                                        "checkedRequirements": sorted(checked_ids),
@@ -4267,7 +4687,9 @@ class Workspace:
             if (complete and guided.get("design") and (route_changed or timing_changed or (before != after and not runner_can_bind)
                     or legacy_inputs or legacy_kinds)):
                 guided["regenerateForInputs"] = True
-                guided.pop("codeGeneration", None)
+                # This comparison is against the last completed design. An interrupted
+                # replacement has its own scope (including resource versions and route),
+                # checked by generate_experiment after the server has been re-probed.
                 self._record(task, "实验资源已绑定，平台按原研究方案更新实验代码。")
             elif complete and runner_can_bind:
                 guided["resourcesUsedByDesign"] = current
@@ -4397,6 +4819,7 @@ class Workspace:
         data_phase = False
         candidate_phase = False
         data_timed_out = False
+        draft = None
         data_seconds = None
         try:
             with self.lock:
@@ -4411,6 +4834,13 @@ class Workspace:
             budget = settings.get("recoveryBudgetSeconds", snapshot["budgetMinutes"] * 60)
             datasets = _experiment_datasets(guided) if guided else []
             skipped = len(guided.get("datasets", [])) - len(datasets) if guided else 0
+            if guided and not _awaiting_evaluation_route(guided):
+                requested = settings.pop("protocolRequest", False)
+                if requested or (protocol.needs_review(snapshot) and (
+                        protocol.pending_decision(guided) or guided.get("experimentProtocol") or settings.get("preparedDatasets") is not None)):
+                    draft = self._draft_protocol(task_id, snapshot, settings, stop)
+                    status, reason = "protocol_review", "请集中核对实验协议，确认后更新代码并送审。"
+                    return
             if guided:
                 snapshot["guided"]["datasets"] = datasets
             if guided and settings.get("preparedDatasets") is None:
@@ -4572,7 +5002,26 @@ class Workspace:
                 self._store_resource_bindings(task_id, all_resources, bindings, complete=not blocking, missing=missing,
                                               prepared=prepared)
                 if blocking:
+                    if workflow_enabled:
+                        with self.lock:
+                            current = self.tasks[task_id]["guided"]
+                            protocol.classify(current)
+                            if protocol.unapproved_model(current):
+                                raise DatasetPreparationError("模型仓库或用途需要确认，请在实验协议中查看模型推荐。")
                     labels = "、".join(row["label"] for row in blocking)
+                    if any(row.get("decision") == "annotation" for row in blocking):
+                        raise DatasetPreparationError(
+                            f"需要确认独立标注或人工记录的来源。{labels}。请在数据与模型准备中查看具体缺项，"
+                            "补充标注或重新确认评测方案。重新下载已选数据无法解决此项。")
+                    if all(row.get("dependencyIssue") for row in blocking):
+                        roots = [row for row in blocking if row["dependencyIssue"] != "upstream"] or blocking
+                        first = roots[0]
+                        cause = first["status"]
+                        if first["dependencyIssue"] in {"unresolved", "cycle", "boundary"}:
+                            cause += " · " + first.get("evidence", "")
+                        raise DatasetPreparationError(
+                            f"实验依赖规划未通过。{first['alias']} · {cause}。共有 {len(blocking)} 个步骤待核对。"
+                            "请查看自动准备的数据资源中的校验记录，内部产物由实验代码生成。")
                     raise DatasetPreparationError(f"实验资源尚未核实：{labels}。可在任务详情查看已绑定资源和待准备项。")
                 if workflow_enabled:
                     scope = _workflow_baseline_scope(guided, all_resources, inspection)
@@ -4663,6 +5112,7 @@ class Workspace:
                             current["missingResources"] = [r for r in current.get("missingResources", []) if not r.get("modelKey")] + [
                                 {"kind": "model", "label": m["repoId"], "required": True, "modelKey": m["key"],
                                  "evidence": m.get("message", "")} for m in failed]
+                            protocol.classify(current)
                         raise DatasetPreparationError(f"模型 {failed[0]['repoId']} 未就绪。{failed[0].get('message', '')} 已保留代码，可补齐后继续。")
                     with self.lock:
                         current = self.tasks[task_id]["guided"]
@@ -4787,6 +5237,10 @@ class Workspace:
 
                     run_settings = (repair.with_views(settings, settings["repairViews"])
                                     if settings.get("repairViews") else settings)
+                    run_settings["derivedArtifacts"] = guided.get("derivedArtifacts", [])
+                    run_settings["dependencyPlan"] = guided.get("dependencyPlan")
+                    with self.lock:
+                        protocol.verify_run(self.tasks[task_id], design, run_settings)
                     code = run_generated(run_settings, design, datasets, collect, stop,
                                          max(0, deadline-time.monotonic()) if fault else budget,
                                          environment=environment, execution_plan=guided.get("executionPlan"),
@@ -4801,7 +5255,8 @@ class Workspace:
                         live = self.tasks[task_id]
                         fault = repair.failure(live, code, run_logs)
                         available = repair.ready_models(live["guided"], settings)
-                        if (not repair.can_diagnose(fault, available) or _awaiting_evaluation_route(live["guided"])
+                        if (protocol.pending_decision(live["guided"]) and _current_execution_blocker(live)
+                                or not repair.can_diagnose(fault, available) or _awaiting_evaluation_route(live["guided"])
                                 or any(m.get("attempt") == live["attempt"] for m in live["metrics"])):
                             break
                         live["lastRunExitCode"] = code
@@ -4826,6 +5281,16 @@ class Workspace:
                     task["lastRunExitCode"] = code
                     pending = task.get("guided") or {}
                     repairable = any(row["role"] != "unknown" for row in _active_input_requirements(pending))
+                    needs_protocol = bool(code == 69 and pending.get("workflowVersion") == 1
+                                          and protocol.pending_decision(pending) and not _awaiting_evaluation_route(pending))
+                    if needs_protocol and protocol.already_confirmed(task):
+                        status, reason = "protocol_regenerate", "代码重复索取已冻结的协议。沿用确认值，修正代码后重新送审。"
+                        return
+                    protocol_snapshot = copy.deepcopy(task) if needs_protocol else None
+                if needs_protocol:
+                    draft = self._draft_protocol(task_id, protocol_snapshot, settings, stop)
+                    status, reason = "protocol_review", "本轮前置检查需要确认实验协议。已暂停运行，保留原输入和代码。"
+                    return
                 status, reason = "decision", _execution_blocker_reason(blocker, code)
                 remaining = budget - (time.monotonic() - execution_started)
                 if (code == 69 and repairable and not _awaiting_evaluation_route(pending) and remaining > 0
@@ -4892,10 +5357,15 @@ class Workspace:
                                     message="已停止准备实验数据。" if stopped else reason,
                                     timedOut=data_timed_out and not stopped,
                                     durationSeconds=round(time.monotonic() - preparation_started, 1))
-                if status == "resource_recovery" and not stopped:
+                if status in ("resource_recovery", "protocol_regenerate") and not stopped:
+                    regenerate_protocol = status == "protocol_regenerate"
                     blocker = _current_execution_blocker(task)
                     guided["inputRepairReason"] = blocker["message"]
                     guided.pop("executionBlocker", None)
+                    if regenerate_protocol:
+                        guided["regenerateForInputs"] = True
+                        guided.pop("codeGeneration", None)
+                        settings.pop("workflowApprovedDesign", None)
                     self._queue_data_preparation(guided)
                     task.update(status="queued", phase="等待补齐实验资源", decision=None, progress=None,
                                 updatedAt=timestamp(), lastRunExitCode=None)
@@ -4908,8 +5378,31 @@ class Workspace:
                     settings["resourceRecovery"] = True
                     self.run_configs[task_id] = settings
                     self.workers.pop(task_id, None)
-                    self._record(task, f"已记录{EXECUTION_STEP_LABELS[blocker['step']]}的缺项。平台将先准备资源，再使用本轮剩余的实验运行预算续跑。",
+                    self._record(task, reason if regenerate_protocol else
+                                 f"已记录{EXECUTION_STEP_LABELS[blocker['step']]}的缺项。平台将先准备资源，再使用本轮剩余的实验运行预算续跑。",
                                  source="runner")
+                    self._save()
+                    self._dispatch()
+                    return
+                if status == "protocol_review" and not stopped:
+                    previous_protocol = guided.get("experimentProtocol") or {}
+                    if previous_protocol.get("status") == "frozen":
+                        guided.setdefault("protocolHistory", []).append(previous_protocol)
+                    if protocol.scope(task) != draft["scope"]:
+                        reason = "核对期间研究条件发生变化，请重新补全协议。"
+                    guided.update(experimentProtocol=draft, stage="protocol_review", error="")
+                    if blocker := _current_execution_blocker(task):
+                        guided["inputRepairReason"] = blocker["message"]
+                    if settings.get("preparedDatasets") is not None:
+                        self._remember_workflow_inputs(task_id, settings)
+                    elif guided.get("dataPreparation", {}).get("status") == "running":
+                        guided["dataPreparation"].update(status="paused", message=reason)
+                    task.update(status="decision", phase="等待确认实验协议", decision=None, progress=None, updatedAt=timestamp())
+                    task["activeSeconds"] += round(time.monotonic() - started, 1)
+                    task.pop("activity", None)
+                    task["summary"] = summarize_task(task)
+                    self.workers.pop(task_id, None)
+                    self._record(task, reason)
                     self._save()
                     self._dispatch()
                     return
@@ -5420,6 +5913,8 @@ class Workspace:
                 stop.set()
             for stop in self.environment_jobs.values():
                 stop.set()
+            for stop in self.project_deletions.values():
+                stop.set()
             self._save()
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
@@ -5616,6 +6111,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True})
             if path == "/api/settings/gpus":
                 return self._json({"gpus": workspace.refresh_gpu_inventory()})
+            if path == "/api/settings/code-space":
+                return self._json(workspace.code_directory_space())
             if path == "/api/settings/github/check":
                 return self._json({"github": workspace.check_github(body)})
             if path == "/api/settings/ai-services":
@@ -5639,11 +6136,13 @@ class Handler(BaseHTTPRequestHandler):
                 if operation == "restore":
                     return self._json(workspace.restore_task(task_id))
                 return self._json(workspace.delete_task(task_id, body))
-            action = re.fullmatch(r"/api/tasks/([a-z0-9]+)/(stop|decision|decision-chat|draft|journal|benchmarks|profile|authors|package|direction|directions-regenerate|guided-retry|evaluation|literature-discovery|dataset-suggestions|dataset-sources|execution-plan|environment-space|conda-environments|conda-environment|ai-service|gpu|baseline|candidate|models|repair|reproduction)", path)
+            action = re.fullmatch(r"/api/tasks/([a-z0-9]+)/(stop|decision|decision-chat|draft|journal|benchmarks|profile|authors|package|direction|directions-regenerate|guided-retry|evaluation|literature-discovery|dataset-suggestions|dataset-sources|execution-plan|environment-space|conda-environments|conda-environment|ai-service|gpu|baseline|candidate|models|repair|protocol|reproduction)", path)
             if action:
                 task_id, name = action.groups()
                 if name == "stop":
                     workspace.stop(task_id)
+                elif name == "protocol":
+                    return self._json(workspace.update_protocol(task_id, body))
                 elif name == "repair":
                     return self._json(workspace.update_experiment_repair(task_id, body))
                 elif name == "decision":

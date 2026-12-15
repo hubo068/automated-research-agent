@@ -72,6 +72,22 @@ class ResearchLogs:
             ).fetchone()
             return [dict(row)] if row else []
 
+    def model_evidence(self, task_id):
+        """Recover older bindings even when retries have filled the recent log window."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT substr(message, 1, 1000) FROM research_log WHERE task_id = ? AND source = 'runner' "
+                "AND message LIKE '[MODEL] %' AND (message LIKE '%识别依赖%' OR message LIKE '%核验通过%' "
+                "OR message LIKE '%固定版本%') ORDER BY sequence DESC LIMIT 160", (task_id,))
+            return [row[0] for row in rows]
+
+    def latest_blocker(self, task_id):
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT message FROM research_log WHERE task_id = ? AND source = 'runner' "
+                "AND message LIKE 'Experiment blocked: {%' ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
+            return row[0] if row else ""
+
     def page(self, task_id, before, limit):
         if before is not None and (not before.isascii() or not before.isdecimal() or len(before) > 19):
             raise ValueError("无效的日志位置。")

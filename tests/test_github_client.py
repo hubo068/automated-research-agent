@@ -146,7 +146,7 @@ class GitHubRequests(unittest.TestCase):
             {"url": "https://papers.example.org/example", "title": TITLE}, {}, stop=self.stop,
             deadline=self.deadline, github=self.client)
         self.assert_api([REPO, REPO + "/commits/main", REPO + "/git/trees/" + TREE])
-        entries, _, warnings = discover_catalog([], [("paper", ROOT)], self.stop,
+        entries, _, warnings = discover_catalog([{"name": "selected", "source": ROOT}], [], self.stop,
                                                  deadline=self.deadline, github=self.client)
         self.assertEqual(warnings, [])
         self.assertEqual(entries[0]["pin"], SHA)
@@ -157,7 +157,7 @@ class GitHubRequests(unittest.TestCase):
         discover_catalog([{"name": "data", "source": source}], [], self.stop, deadline=self.deadline, github=self.client)
         self.assert_api([REPO, REPO + "/commits/" + SHA, REPO + "/git/trees/" + TREE])
         self.replies.append((200, {"private": True, "default_branch": "main"}, {}))
-        entries, _, warnings = discover_catalog([], [("paper", ROOT)], self.stop, deadline=self.deadline,
+        entries, _, warnings = discover_catalog([{"name": "selected", "source": ROOT}], [], self.stop, deadline=self.deadline,
                                                  github=GitHubClient(TOKEN))
         self.assertFalse(entries)
         self.assertIn("仅支持核验公开", warnings[0])

@@ -22,6 +22,7 @@ class RouteMediaTests(unittest.TestCase):
         self.workspace.ai_services = {}
         self.workspace.settings = server.DEFAULTS.copy()
         self.workspace.workers = {}
+        self.workspace.project_deletions = {}
         self.workspace.run_configs = {}
         self.task = server.new_task({"title": "Video evaluation", "goal": "Check selected video route", "mode": "ssh",
                                      "guided": True})

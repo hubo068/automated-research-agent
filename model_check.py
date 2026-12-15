@@ -24,6 +24,44 @@ def metadata(name):
     if item.stat().st_size > 32000000:
         fail("索引或配置文件异常。")
     return json.loads(item.read_text(encoding="utf-8"))
+def test_interface(kind, model, tokenizer, processor):
+    import torch
+    if kind in {"vision_language", "vision_logits"}:
+        from PIL import Image
+        if processor is None or not hasattr(processor, "apply_chat_template"):
+            raise ValueError("processor")
+        image = Image.new("RGB", (112, 112))
+        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Answer A or B."}]}]
+        prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = processor(text=[prompt], images=[image], return_tensors="pt")
+        if "pixel_values" not in inputs or inputs["pixel_values"].numel() == 0:
+            raise ValueError("visual input")
+        tokenizer = getattr(processor, "tokenizer", tokenizer)
+    else:
+        inputs = tokenizer("Model check", return_tensors="pt")
+    with torch.inference_mode():
+        output = model.eval()(**inputs, return_dict=True)
+    if kind == "embedding":
+        hidden = output.last_hidden_state
+        if hidden.ndim != 3 or hidden.shape[0] != 1 or not hidden.numel() or not torch.isfinite(hidden).all():
+            raise ValueError("embedding")
+        return "文本编码向量"
+    logits = output.logits
+    if logits.ndim != 3 or logits.shape[0] != 1 or not torch.isfinite(logits[0, -1]).all():
+        raise ValueError("logits")
+    if kind == "vision_logits":
+        # Synthetic labels test the scoring interface only, never define experimental labels.
+        for pair in (("A", "B"), (" A", " B"), ("yes", "no"), ("0", "1")):
+            labels = [tokenizer.encode(v, add_special_tokens=False) for v in pair]
+            if not all(len(ids) == 1 for ids in labels):
+                continue
+            ids = [label[0] for label in labels]
+            if (len(set(ids)) == 2 and not set(ids).intersection(tokenizer.all_special_ids)
+                    and min(ids) >= 0 and max(ids) < logits.shape[-1] and torch.isfinite(logits[0, -1, ids]).all()):
+                return "图文前向及两项独立标签 logits"
+        raise ValueError("binary labels")
+    return "图文前向" if kind == "vision_language" else "文本生成 logits"
+
 def inspect():
     if request.get("space"):
         return {"freeBytes": shutil.disk_usage(path).free}
@@ -74,13 +112,16 @@ def inspect():
                 fail("处理器配置格式异常。")
     import transformers as lib
     options = dict(local_files_only=True, trust_remote_code=False)
+    interfaces = set(request.get("interfaces", []))
+    verified, tests = set(), []
+    tokenizer = processor = None
     if "config" in parts:
         lib.AutoConfig.from_pretrained(str(path), **options)
     if "tokenizer" in parts:
-        lib.AutoTokenizer.from_pretrained(str(path), **options)
+        tokenizer = lib.AutoTokenizer.from_pretrained(str(path), **options)
     if "processor" in parts:
         proc = lib.AutoImageProcessor if any("ImageProcessor" in name for name in request["loaders"]) else lib.AutoProcessor
-        proc.from_pretrained(str(path), **options)
+        processor = proc.from_pretrained(str(path), **options)
     if weights:
         from safetensors import safe_open
         for shard in weights:
@@ -93,6 +134,9 @@ def inspect():
                     fail("权重文件与分片索引不符。")
         loaders = {name.split(".")[-2] for name in request["loaders"] if name.endswith(".from_pretrained")
                    and re.fullmatch(r"AutoModel[A-Za-z0-9]*|[A-Za-z0-9_]+For(?:CausalLM|ConditionalGeneration)", name.split(".")[-2])}
+        required = {"vision_language": "AutoModelForImageTextToText", "vision_logits": "AutoModelForImageTextToText",
+                    "embedding": "AutoModel", "text_generation": "AutoModelForCausalLM"}
+        loaders.update(required[k] for k in interfaces if k in required)
         if not loaders:
             loaders = {"AutoModelForImageTextToText" if multimodal else "AutoModel"}
         for name in loaders:
@@ -100,8 +144,22 @@ def inspect():
                                                             torch_dtype="auto", **options)
             if info.get("missing_keys") or info.get("mismatched_keys"):
                 fail("存在缺失或形状不符的权重，请核对模型类别和版本。")
+            if "model" in interfaces:
+                verified.add("model")
+            for kind in sorted(interfaces):
+                if required.get(kind) != name:
+                    continue
+                try:
+                    tests.append(test_interface(kind, model, tokenizer, processor))
+                    verified.add(kind)
+                except (MemoryError, ImportError):
+                    raise
+                except Exception as exc:
+                    fail("模型已加载，但协议接口测试失败（" + kind + "，" + type(exc).__name__ +
+                         "）。请核对处理器、模型类别与当前推理环境。", "MODEL_INTERFACE_MISMATCH")
             del model
-    return {"bytes": sum(p.stat().st_size for p in path.iterdir() if p.is_file()), "load": "CPU 离线加载通过"}
+    return {"bytes": sum(p.stat().st_size for p in path.iterdir() if p.is_file()), "verifiedInterfaces": sorted(verified),
+            "load": "CPU 离线加载通过" + ("，接口测试通过 · " + "、".join(tests) if tests else "")}
 try:
     print("ASSET_CHECK " + json.dumps(inspect()))
 except ImportError as exc:

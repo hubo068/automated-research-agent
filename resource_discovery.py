@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 from time import monotonic
 from urllib.parse import quote, unquote
 
+import experiment_dependencies as dependencies
 from dataset_transfer import DatasetTransferError, read_public_resource, validate_public_dataset_url
 from github_client import RepositoryAPI
 from github_datasets import github_documentation_media, is_github_explanatory_media_source, is_github_non_dataset_source
@@ -240,15 +241,56 @@ def _candidate_summary(entry):
             "files": sorted(files, key=lambda path: (not bool(re.search(r"score|eval|annot|split|video|config", path, re.I)), path))[:60]}
 
 
-def discover_catalog(datasets, evidence, stop, *, deadline, read=read_public_resource, github=None):
-    """Follow provider references in chosen inputs, literature and one level of upstream README links."""
+def discover_catalog(datasets, evidence, stop, *, deadline, read=read_public_resource, github=None,
+                     confirmed_models=(), suggestions=None):
+    """Only selected inputs and approved model sources may initiate provider requests.
+
+    A paper citation is evidence, not permission. A selected project's README can
+    point to its own distribution on another host, but not authorize other projects.
+    """
     queue = deque()
+    selected_repos = set()
+    suggested = set()
+
+    def suggest(url, origin):
+        if suggestions is None or len(suggestions) >= 12:
+            return
+        ref = _reference(url)
+        if not ref or ref[1] == "model" or ref[:3] in selected_repos or ref[:3] in suggested:
+            return
+        provider, kind, repo = ref[:3]
+        if kind == "repo" and not re.search(r"bench|dataset|corpus|annotations?", repo + "/" + ref[4], re.I):
+            return
+        base = "https://github.com/" if provider == "github" else "https://huggingface.co/datasets/"
+        suggestions.append({"repoId": repo, "source": base + repo, "origin": origin[:140]})
+        suggested.add(ref[:3])
+
+    def related_links(text, ref, origin):
+        related = []
+        for link in reference_links(text):
+            child = _reference(link)
+            if not child or child[:3] in selected_repos:
+                continue
+            # A matching name alone or a mention in a comparison table is insufficient.
+            if (child[0] != ref[0] and child[1] != "model" and ref[1] != "model"
+                    and child[2].casefold() == ref[2].casefold()):
+                related.append((link, origin, False, True, text[:64000]))
+            else:
+                suggest(link, origin)
+        return related
+
     for item in datasets:
         source = item["source"]
         if not is_github_non_dataset_source(source):
             queue.append((source, f"已选输入 {item['name']}", True, True, ""))
+            if ref := _reference(source):
+                selected_repos.add(ref[:3])
+    for url in confirmed_models:
+        if (ref := _reference(url)) and ref[1] == "model":
+            queue.append((url, "已确认的文献模型版本", False, False, ""))
     for label, material in evidence:
-        queue.extend((url, label, True, False, "") for url in reference_links(material))
+        for url in reference_links(material):
+            suggest(url, label)
 
     def fetch(url, max_bytes=1024 * 1024):
         return read(url, stop=stop, deadline=deadline, max_bytes=max_bytes, allow_query="?" in url)
@@ -279,14 +321,13 @@ def discover_catalog(datasets, evidence, stop, *, deadline, read=read_public_res
                 pin, files, source = _huggingface(ref, fetch)
         except (DatasetTransferError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             detail = f" {error}" if isinstance(error, DatasetTransferError) else ""
-            warnings.append(f"无法核实公开仓库 {ref[2]} 的版本和文件清单。{detail}")
+            warnings.append(f"无法核实公开仓库 {ref[2]} 的版本和文件清单。来源为{origin}。{detail}")
             if dataset_source and expand and ref[0] == "github" and COMMIT.fullmatch(ref[3]):
                 # Public API rate limits can differ from raw fixed-version access.
                 readme_url = f"https://raw.githubusercontent.com/{ref[2]}/{ref[3]}/README.md"
                 try:
                     readme = fetch(readme_url, max_bytes=384_000).decode("utf-8", errors="replace")
-                    links = [(link, f"{ref[2]} 固定版本说明", False, True, readme[:64000])
-                             for link in reference_links(readme)]
+                    links = related_links(readme, ref, f"{ref[2]} 固定版本说明")
                     queue.extendleft(reversed(links))
                 except (DatasetTransferError, OSError, ValueError):
                     pass
@@ -305,13 +346,12 @@ def discover_catalog(datasets, evidence, stop, *, deadline, read=read_public_res
                         "source": source, "evidence": origin, "selected": [selected] if selected in files else [],
                         "readme": readme[:4200], "datasetSource": dataset_source,
                         "datasetDocs": [dataset_document] if dataset_document else []}
-        if expand and readme:
-            links = [(link, f"{ref[2]} 官方说明", False, dataset_source, readme[:64000] if dataset_source else "")
-                     for link in reference_links(readme)]
-            if dataset_source:
-                queue.extendleft(reversed(links))
-            else:
-                queue.extend(links)
+        if expand and dataset_source and readme:
+            queue.extendleft(reversed(related_links(readme, ref, f"{ref[2]} 官方说明")))
+    if suggestions:
+        # A citation can also be a selected project's authorized distribution.
+        visited = {key[:3] for key in attempted}
+        suggestions[:] = [item for item in suggestions if _reference(item["source"])[:3] not in visited]
     entries = list(catalog.values())
     return entries, [_candidate_summary(entry) for entry in entries], warnings
 
@@ -419,7 +459,39 @@ def _pick(entry, kind, path):
     return [], ""
 
 
-def resolve_requirements(proposal, catalog, datasets, *, cited_material, required_kinds=(), required_rows=()):
+_INDEPENDENT = re.compile(
+    r"人工(?:编写|标注|审核)|独立(?:固定)?(?:评测|标注|真值)|标准答案|评测标签|真值|"
+    r"\b(?:ground[ -]?truth|gold labels?|human[- ](?:labeled|annotated|written)|independent labels?)\b", re.I)
+_EXCLUDED_LABELS = re.compile(
+    r"(?:禁止|严禁|不得|不能|不要|无需|不可|不)(?:使用|读取|访问|利用|依赖|引入|接触|泄露|泄漏|暴露|包含|生成|构造|伪造|从)?"
+    r"(?:问答|评测|测试|答案|问题|任何|官方|独立)?(?:真值|标准答案|人工标注|评测标签)|"
+    r"(?:真值|标准答案|评测标签)(?:字段|信息)?(?:仅|只)(?:保留|提供|开放)?(?:用于|供|给|作)(?:官方)?(?:评分|评估|评测)|"
+    r"(?:真值|标准答案|评测标签)(?:字段)?(?:不得|禁止|不能|不可|不)(?:进入|用于|参与|传入|提供给|泄露给)|"
+    r"\b(?:without|do not|never)(?: using| use| reading| read| accessing| access)? (?:ground[ -]?truth|gold labels?)\b|"
+    r"\b(?:ground[ -]?truth|gold labels?) (?:is |are )?(?:only for (?:evaluation|scoring)|for (?:evaluation|scoring) only)\b", re.I)
+
+
+def _needs_annotation(text):
+    # "禁止使用问答真值" describes a restriction on memory generation.
+    return bool(_INDEPENDENT.search(_EXCLUDED_LABELS.sub("", text)))
+
+
+def _label_boundary(text, stage):
+    """A report may compare against existing references, never create its own truth."""
+    text = re.sub(r"(?:禁止|不得|不能|不可|不)(?:生成|构造|伪造)(?:真值|标准答案|评测标签)", "", text)
+    if re.search(r"(?:生成|构造|合成|编造|伪造|充当|替代)(?:新的|评测|独立|官方)?(?:真值|标准答案|评测标签)|"
+                 r"(?:generate|invent|synthesize|fabricate) (?:the )?(?:ground[ -]?truth|gold labels?)", text, re.I):
+        return True
+    if stage == "report" and re.search(r"评分|评测|评估|统计|scor|evaluat|metric", text, re.I):
+        text = re.sub(
+            r"(?:依据|使用|基于|读取|对照|核对|比对|结合|匹配|与|和|按|根据)(?:已有|已绑定|原始|官方|冻结|独立|人工|问答|评测|的){0,4}"
+            r"(?:真值|标准答案|评测标签)|(?:compare against|against|using|read) (?:the )?(?:official |existing )?"
+            r"(?:ground[ -]?truth|gold labels?)", "", text, flags=re.I)
+    return _needs_annotation(text)
+
+
+def resolve_requirements(proposal, catalog, datasets, *, cited_material, required_kinds=(), required_rows=(),
+                         inspection=(), derived=None, model_aliases=(), pinned=(), external=None, parameters=None):
     """Validate model suggestions against source evidence and exact provider file manifests."""
     requirements = proposal.get("requirements")
     if not isinstance(requirements, list) or len(requirements) > RESOURCE_LIMIT:
@@ -434,8 +506,24 @@ def resolve_requirements(proposal, catalog, datasets, *, cited_material, require
         if ref and COMMIT.fullmatch(ref[3]):
             fixed.setdefault(ref[:3], set()).add(ref[3])
     manifest, missing, seen, checked = [], [], {}, set()
-    handled = {intent["id"] for intent in required_rows if intent.get("alias") and
-               (bound := selected.get(intent["alias"].casefold())) and bound["source"].startswith("/")}
+    inspected = {r["name"] for r in inspection if r.get("status") in {"partial", "complete"}
+                 and r.get("kind") in {"file", "directory"}}
+    media_only = {r["name"] for r in inspection if r.get("format") in {"image", "video"} or
+                  ((r.get("structure") or {}).get("mediaFiles", 0) > 0
+                   and "labels" not in (r.get("structure") or {}).get("features", []))}
+    pending_outputs = []
+    aliases = {r["name"] for r in datasets} | {r["id"] for r in pinned} | set(model_aliases)
+    aliases.update(r["alias"] for r in requirements if isinstance(r, dict) and isinstance(r.get("alias"), str))
+    handled = set()
+    for intent in required_rows:
+        alias = intent.get("alias")
+        bound = selected.get(alias.casefold()) if alias else None
+        if not bound or bound["name"] != alias:
+            continue
+        if intent["role"] == "labels" and alias in media_only:
+            continue
+        if bound["source"].startswith("/") or (intent["role"] in {"labels", "events", "data"} and alias in inspected):
+            handled.add(intent["id"])
     for row in requirements:
         if not isinstance(row, dict):
             raise ValueError("实验资源需求记录无效。")
@@ -447,7 +535,7 @@ def resolve_requirements(proposal, catalog, datasets, *, cited_material, require
         if intent and intent.get("alias"):
             alias = intent["alias"]
         quote_text = " ".join(str(row.get("evidence") or "").split())[:300]
-        if kind not in RESOURCE_KINDS or not isinstance(alias, str) or not ALIAS.fullmatch(alias):
+        if not isinstance(kind, str) or kind not in RESOURCE_KINDS or not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError("实验资源类型或别名无效。")
         # Distinct steps may explicitly request one model. The workbench verifies
         # the repository and path before exposing a shared alias to the runner.
@@ -458,6 +546,10 @@ def resolve_requirements(proposal, catalog, datasets, *, cited_material, require
             if intent:
                 quote_text = intent["detail"]
             elif kind not in required_kinds:
+                if derived is not None and kind in ("data", "events") and row.get("delivery") in ("derive", "state"):
+                    missing.append(dict(kind=kind, alias=alias, label=str(row.get("label") or alias)[:140],
+                                        dependencyIssue="plan", field="evidence", evidence=quote_text,
+                                        status="evidence 需要引用至少 6 个字符的连续研究方案原文"))
                 continue
             else:
                 quote_text = "上轮实验明确要求此资源。"
@@ -470,12 +562,52 @@ def resolve_requirements(proposal, catalog, datasets, *, cited_material, require
         model_role = row.get("modelRole") if row.get("modelRole") in ("baseline", "evaluation") else "candidate"
         source = sources.get(str(row.get("candidate") or ""))
         path = row.get("path") or ""
-        if existing and kind in {"data", "config"} and not is_github_non_dataset_source(existing["source"]):
+        delivery = row.get("delivery")
+        stage = row.get("stage") or ("freeze" if row.get("manifest") is True else "run")
+        manual = kind == "labels" or _needs_annotation(label) or _label_boundary(quote_text, stage)
+        if delivery in ("derive", "state") and derived is not None:
+            # A proposed transformation cannot change a frozen input contract or
+            # turn independent annotations into model-generated observations.
+            inputs, keys = dependencies.split_inputs(row.get("inputs"), parameters or {}, aliases)
+            method = row.get("method")
+            primary = row.get("manifest") is True
+            reason = dependencies.plan_error(row, inputs, method, stage, primary, existing)
+            if not reason and _label_boundary(method, stage):
+                reason = "method 涉及独立标注或真值，请明确隔离规则，仅在评分时读取已有答案，禁止用预测生成真值"
+            if not reason and (intent or kind in required_kinds):
+                reason = "已有外部输入约定，不能将其改为内部生成"
+            if not reason and not manual and kind in {"events", "data"}:
+                pending_outputs.append({"alias": alias, "kind": kind, "label": label, "evidence": quote_text,
+                                        "inputs": list(dict.fromkeys(inputs)), "method": method.strip(),
+                                        **({"protocolKeys": keys} if keys else {}),
+                                        "delivery": delivery, "stage": stage, "manifest": primary,
+                                        "needsMedia": delivery == "derive" and (row.get("needsMedia") is True or
+                                            stage != "report" and bool(re.search(
+                                            r"保存.{0,8}关键帧|读取.{0,8}画面|提取.{0,8}视频帧|从视频生成|视觉事件描述|extract (?:key ?)?frames",
+                                            method + " " + quote_text, re.I))),
+                                        "output": f"derived/{alias}.jsonl" if delivery == "derive" else ""})
+                continue
+            if not manual and kind in {"events", "data"}:
+                missing.append(_unresolved(intent) if intent else dict(
+                        kind=kind, label=label, alias=alias, evidence=quote_text, dependencyIssue="plan",
+                        status=reason, stage=stage if stage in dependencies.STAGES else "", field=reason.split(" ")[0]))
+                continue
+        if manual and kind in {"data", "labels", "events"} and (delivery in ("derive", "state") or
+                (existing and (alias in media_only or
+                               (not intent and (existing["name"] != alias or alias not in inspected))))):
+            missing.append(_unresolved(intent) if intent else dict(kind=kind, label=label, alias=alias, evidence=quote_text))
+            continue
+        if row.get("delivery") == "manual":
+            source = None
+        direct = kind in {"data", "config"} or (kind in {"labels", "events"} and alias in inspected)
+        if existing and direct and existing["name"] == alias and not is_github_non_dataset_source(existing["source"]):
             continue
         # Manual absolute-path inputs carry user authorization, unlike guessed paths or provider search matches.
         if (existing and existing["source"].startswith("/") and not is_github_non_dataset_source(existing["source"])
                 and ((intent and intent.get("alias") == alias) or _manual_role(existing, kind, quote_text))):
             continue
+        if source and source["ref"][1] == "model" and kind not in {"model", "generator"}:
+            source = None
         if source and source["pin"] not in fixed.get(source["ref"][:3], {source["pin"]}):
             source = None
         if source and (kind in {"model", "baseline"} or kind == "generator" and source["ref"][1] == "model"):
@@ -483,9 +615,9 @@ def resolve_requirements(proposal, catalog, datasets, *, cited_material, require
             match = repo.rsplit("/", 1)[-1].casefold() in quote_text.casefold()
             if not match:
                 source = None
-        files, archive = _pick(source, kind, path) if source and (not path or _safe_path(path)) else ([], "")
+        files, archive = _pick(source, kind, path) if source and isinstance(path, str) and (not path or _safe_path(path)) else ([], "")
         if not files or len(files) > FILE_LIMIT or existing:
-            missing.append(_unresolved(intent) if intent else {"kind": kind, "label": label, "evidence": quote_text})
+            missing.append(_unresolved(intent) if intent else {"kind": kind, "label": label, "alias": alias, "evidence": quote_text})
             if kind == "model":
                 missing[-1].update(modelRole=model_role, alias=alias, required=True)
             continue
@@ -504,6 +636,16 @@ def resolve_requirements(proposal, catalog, datasets, *, cited_material, require
                         "baseline": "原始基线实现", "scorer": "协议指定的评测代码"}.get(kind, kind),
                         "evidence": "上轮实验明确要求此资源。",
                         **({"alias": "required_model", "required": True} if kind == "model" else {})})
+    sources, media = dependencies.external_inputs(datasets, inspection, [*pinned, *manifest], model_aliases)
+    if external is not None:
+        external.update(sources)
+    if pending_outputs:
+        dependencies.plan_nodes(pending_outputs, sources, media, missing, derived)
+    for item in missing:
+        if not item.get("dependencyIssue") and item["kind"] in {"events", "labels", "data"} and (item["kind"] == "labels" or
+                _needs_annotation(item["label"] + " " + item.get("evidence", ""))):
+            item.update(status="需要研究者确认标注来源", decision="annotation",
+                        action="请绑定已有独立标注，或先完成独立标注。也可另选已有正式评测的方案，须重新确认评测口径。不能用模型输出替代真值。")
     return manifest, missing
 
 
@@ -517,7 +659,8 @@ def _manual_role(row, kind, evidence):
 
 
 def _unresolved(requirement):
-    return {**({"alias": requirement.get("alias") or requirement["id"], "required": True} if requirement["role"] == "model" else {}),
+    return {**({"alias": requirement["alias"]} if requirement.get("alias") else {}),
+            **({"alias": requirement.get("alias") or requirement["id"], "required": True} if requirement["role"] == "model" else {}),
             "requirementId": requirement["id"], "kind": requirement["role"], "label": requirement["label"],
             "evidence": requirement["detail"], "routeId": requirement["routeId"],
             **({"stage": requirement["stage"]} if requirement.get("stage") else {})}

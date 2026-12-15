@@ -120,9 +120,14 @@
       <div class="dialog-body">
         <p class="directory-delete-question">确定删除「<strong id="task-delete-name"></strong>」？</p>
         <p id="task-delete-scope" class="short-info">任务记录、研究日志、文献附件和投稿材料将从此工作台永久删除。此操作无法撤销。</p>
+        <div id="task-delete-project" hidden>
+          <label><input type="checkbox" id="task-delete-remote" checked aria-describedby="task-delete-path task-delete-note">同时删除服务器项目目录</label>
+          <code id="task-delete-path"></code>
+          <p class="short-info" id="task-delete-note" aria-live="polite"></p>
+        </div>
         <p id="task-delete-error" class="form-error" role="alert" hidden></p>
       </div>
-      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close" autofocus>取消</button><button type="submit" class="button danger-button">永久删除</button></footer>
+      <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close" autofocus>取消</button><button type="submit" id="task-delete-submit" class="button danger-button">永久删除</button></footer>
     </form>
   </dialog>
 
@@ -431,7 +436,11 @@
           <legend><span data-icon="terminal"></span>实验服务器</legend>
           <div class="form-grid host"><label>服务器地址<input name="remoteHost" placeholder="research.example.com" autocomplete="off"></label><label>SSH 端口<input name="remotePort" type="number" min="1" max="65535" value="22"></label></div>
           <div class="form-grid"><label>SSH 用户<input name="remoteUser" autocomplete="off"></label><div class="secret-field"><label>SSH 口令<input name="remotePassword" type="password" autocomplete="new-password"></label><label class="check-label"><input name="clearRemotePassword" type="checkbox">清除已保存口令</label></div></div>
-          <div class="form-grid host"><label>代码目录<input name="codeDir" placeholder="本机或 SSH 服务器上的路径" autocomplete="off"></label><label>并行任务数<input name="maxParallel" type="number" min="1" max="8" value="2" required></label></div>
+          <div class="form-grid host"><label>代码目录<input name="codeDir" placeholder="本机或 SSH 服务器上的路径" autocomplete="off" aria-describedby="code-space-status"></label><label>并行任务数<input name="maxParallel" type="number" min="1" max="8" value="2" required></label></div>
+          <div class="code-space-row">
+            <p id="code-space-status" role="status"></p>
+            <button id="code-space-refresh" type="button" class="button secondary" disabled><span data-icon="refresh"></span>刷新空间</button>
+          </div>
           <label>共享资产目录（可选）<input name="assetRoot" maxlength="1200" placeholder="/data/hubo/assets" autocomplete="off" spellcheck="false" aria-describedby="asset-root-help"></label>
           <p class="field-help" id="asset-root-help">数据、模型、源码和评测资源在此分类管理，供同一 SSH 账号的各任务复用。留空时使用代码目录下的 assets。</p>
           <label class="check-label"><input type="checkbox" name="modelAutoDownload" checked>自动下载缺失的公开模型</label>

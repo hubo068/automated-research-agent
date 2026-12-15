@@ -3,6 +3,7 @@
 WORKFLOW_LAUNCHER = r'''
 import fcntl
 import hashlib
+import math
 import shutil
 from collections import deque
 from uuid import uuid4
@@ -394,6 +395,155 @@ def legacy_workflow_group(store, workflow):
     return store / hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+class DependencyError(Exception):
+    pass
+
+
+def dependency_event(alias, status, count=0, stage=""):
+    row = dict(alias=alias, status=status, count=count, stage=stage)
+    print("\n" + config["workflow"]["eventMarker"] + json.dumps({"dependency": row}), flush=True)
+
+
+def setup_dependencies(workflow, output, stage, manifest_hash="", *, pilot=False, scope=None):
+    graph = workflow.get("dependencyPlan")
+    if not graph:
+        return
+    cache = ""
+    if not pilot:
+        if not scope:
+            stamps = [checkpoint_asset_identity(d["source"]) for d in config["datasets"]]
+            stamps.extend(checkpoint_asset_identity(p) for p in workflow["modelPaths"])
+            scope = hashlib.sha256(json.dumps([workflow["identity"], stamps]).encode()).hexdigest()
+        parent = private_directory(root.parent / ".research-steps")
+        cache = str(private_directory(parent / scope))
+    nodes = [{k: n[k] for k in ("alias", "delivery", "stage", "inputs")} for n in graph["nodes"]]
+    params = dict(nodes=nodes, stage=stage, first=workflow["steps"][0]["id"], output=str(output),
+                  cache=cache, resume=workflow["resume"], pilot=graph["pilot"] if pilot else None,
+                  manifestHash=manifest_hash)
+    environment["RESEARCH_STEPS"] = json.dumps(params, separators=(",", ":"))
+
+
+def verify_dependencies(workflow, output, stage, *, pilot=False, reused=False):
+    graph = workflow.get("dependencyPlan")
+    if not graph:
+        if workflow.get("derivedArtifacts"):
+            check_derived_outputs(output, workflow, stage)
+        return
+    receipts = output / ".step-receipts"
+    name = "sample"
+    count = 0
+
+    def verify_file(path, expected):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError()
+        h = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 ** 2), b""):
+                h.update(block)
+        if h.hexdigest() != expected:
+            raise ValueError()
+
+    try:
+        if (pilot or any(n["stage"] == stage for n in graph["nodes"])) and not stat.S_ISDIR(receipts.lstat().st_mode):
+            raise ValueError()
+        if pilot:
+            sample = json.loads(read_workflow_text(receipts / "@sample", 512))
+            count = sample["count"]
+            if not (0 < count <= graph["pilot"]["samples"] and 0 < sample["groups"] <= graph["pilot"]["groups"]):
+                raise ValueError()
+        check_derived_outputs(output, workflow, stage)
+        for node in graph["nodes"]:
+            if node["stage"] != stage:
+                continue
+            name = node["alias"]
+            if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name):
+                raise ValueError()
+            record = json.loads(read_workflow_text(receipts / name, 16 * 1024 ** 2))
+            status = record["status"]
+            if node["delivery"] == "state":
+                if status != "initialized":
+                    raise ValueError()
+            else:
+                if status not in ("built", "reused") or not record["count"] > 0 or (pilot and status == "reused"):
+                    raise ValueError()
+                if node.get("manifest") and pilot and record["count"] > count:
+                    raise DependencyError("预实验冻结清单超过抽样范围，请核对样本入口。")
+                base = output / "derived"
+                verify_file(base / (name + ".jsonl"), record["sha256"])
+                folder = base / (name + ".files")
+                for filename, expected in record["files"].items():
+                    if (not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,159}", filename)
+                            or not stat.S_ISDIR(folder.lstat().st_mode)):
+                        raise ValueError()
+                    verify_file(folder / filename, expected)
+            if not pilot:
+                status = "reused" if reused and node["delivery"] != "state" else status
+                dependency_event(name, status, record["count"], stage)
+                action = {"initialized": "已初始化", "built": "生成并校验通过", "reused": "已复用并核验"}[status]
+                print(f"[{stage}] {name} {action}。", flush=True)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError, WorkflowSetupError) as error:
+        raise DependencyError(f"{stage} 阶段未通过 {name} 产物或步骤记录校验。{error}") from None
+    return count
+
+
+def pilot_workflow(workflow, base_argv):
+    """Same code/arguments and data visibility. Never publish pilot metrics or checkpoints."""
+    graph = workflow["dependencyPlan"]
+    trial = private_directory(root / ".pilot")
+    output = private_directory(trial / "output")
+    src = shutil.copytree(source_dir, trial / "src")
+    argv = [*base_argv[:-1], str(src / "experiment.py")]
+    staged = workflow["plan"]["mode"] == "staged"
+    steps = scoped_steps(workflow)[0] if staged else workflow["steps"]
+    recent, metrics = deque(maxlen=18), deque(maxlen=1)
+    manifest_hash, blocked = "", []
+    dependency_event("@pilot", "running")
+    print("开始隔离预实验，最多 3 组、10 个真实样本，沿用本轮时间预算，指标不计入正式结果。", flush=True)
+
+    def capture(line):
+        remember_metric(metrics, line)
+        if metrics and not math.isfinite(json.loads(metrics[-1][7:])["value"]):
+            metrics.clear()
+        value = line.decode("utf8", "replace").strip()
+        if value.startswith("Experiment blocked:"):
+            blocked[:] = [value]
+        elif value and not value.startswith(("METRIC ", "{", "PROGRESS ")):
+            recent.append(value[:800])
+
+    try:
+        for step in steps:
+            stage = step["id"]
+            recent.clear()
+            blocked.clear()
+            data = scoped_inputs(trial, step["view"], step["datasets"]) if staged else data_dir
+            args = resolved_arguments(step, data, manifest_hash)
+            setup_dependencies(workflow, output, stage, manifest_hash, pilot=True)
+            run([*argv, "--data-dir", str(data), "--output-dir", str(output), *args], src,
+                consume=capture, quiet=True)
+            count = verify_dependencies(workflow, output, stage, pilot=True)
+            if stage == "freeze":
+                manifest_hash = frozen_manifest_hash(output, workflow["plan"])
+            elif manifest_hash and manifest_hash != frozen_manifest_hash(output, workflow["plan"]):
+                raise DependencyError("预实验中冻结清单被改写。")
+        if not metrics:
+            raise DependencyError("未收到预实验评分指标，请检查推理、评分与 METRIC 输出。")
+    except (RunDeadline, subprocess.TimeoutExpired):
+        dependency_event("@pilot", "failed", stage=stage)
+        raise
+    except (subprocess.CalledProcessError, DependencyError, WorkflowSetupError, OSError) as error:
+        dependency_event("@pilot", "failed", stage=stage)
+        for line in recent:
+            print("[预实验] " + line, flush=True)
+        if getattr(error, "returncode", None) == 69 and blocked:
+            print(blocked[0], flush=True)
+            raise
+        raise DependencyError(f"预实验 {stage} 失败，未启动正式实验。{error}") from None
+    finally:
+        environment.pop("RESEARCH_STEPS", None)
+    dependency_event("@pilot", "passed", count)
+    print(f"预实验通过，已验证 {count} 个样本。开始正式实验。", flush=True)
+
+
 def execute_workflow(workflow, base_argv):
     plan, steps = workflow["plan"], workflow["steps"]
     keys = None
@@ -445,6 +595,7 @@ def execute_workflow(workflow, base_argv):
                     prepared_views[view] = scoped_inputs(work, view, command["datasets"])
                 inputs_dir = prepared_views[view]
             if index <= state["completed"]:
+                verify_dependencies(workflow, output, step, reused=True)
                 workflow_event(step, "reused")
                 if step == "run":
                     for metric in state["metrics"]:
@@ -458,10 +609,12 @@ def execute_workflow(workflow, base_argv):
             metrics = deque(maxlen=1000)
             try:
                 args = resolved_arguments(command, inputs_dir, state["manifestHash"])
+                setup_dependencies(workflow, output, step, state["manifestHash"], scope=keys[index-1] if keys else None)
                 consume = (lambda line: remember_metric(metrics, line)) if step == "run" else None
                 run([*base_argv, "--data-dir", str(inputs_dir), "--output-dir", str(output), *args],
                     source_dir, consume=consume,
                     hold_fds=(lock.fileno(),))
+                verify_dependencies(workflow, output, step)
                 state = commit_workflow_step(work, output, state, step, index, plan, metrics)
             except subprocess.CalledProcessError as error:
                 workflow_event(step, "failed", error.returncode)
@@ -469,7 +622,7 @@ def execute_workflow(workflow, base_argv):
             except (RunDeadline, subprocess.TimeoutExpired):
                 workflow_event(step, "failed", 124)
                 raise
-            except (OSError, WorkflowSetupError):
+            except (OSError, WorkflowSetupError, DependencyError):
                 workflow_event(step, "failed", 1)
                 raise
             workflow_event(step, "completed", 0)

@@ -255,6 +255,8 @@ function resetWorkspace() {
   announceGuidedActivity('');
   $('researcher-delete-name').textContent = '';
   $('task-delete-name').textContent = '';
+  $('task-delete-path').textContent = '';
+  delete $('task-delete-form').dataset.projectPath;
   $('authors-task-name').textContent = '';
   $('delete-ai-service-name').textContent = '';
   $('task-ai-service-title-detail').textContent = '';
@@ -435,6 +437,7 @@ function render() {
   if ($('settings-dialog').open) {
     renderAiServiceSettings();
     renderGithubSettings();
+    syncCodeSpace();
   }
   if ($('task-dialog').open) {
     syncNewTaskAiService();
@@ -481,15 +484,16 @@ function render() {
   const task = view.detail;
   const workbench = usesExperimentWorkspace(task);
   const frame = workbench
-    ? `<section id="hero-slot" data-task="${esc(task.id)}"></section><div id="experiment-navigation-slot"></div><div id="decision-slot"></div><div id="guided-slot"></div><div class="experiment-run-details" id="experiment-run-details"><div id="execution-plan-slot"></div><div id="result-slot"></div><div id="chart-slot"></div></div><div id="log-slot"></div><details class="experiment-records"><summary>研究资料与稿件</summary><div class="details"><div class="details-column"><div id="summary-slot"></div><div id="evaluation-slot"></div><div id="plan-slot"></div></div><div class="details-column"><div id="journal-slot"></div><div id="package-slot"></div><div id="reference-slot"></div></div></div></details>`
-    : `<section id="hero-slot" data-task="${esc(task.id)}"></section><div id="reproduction-slot"></div><div id="decision-slot"></div><div id="execution-plan-slot"></div><div id="result-slot"></div><div id="guided-slot"></div><div class="details"><div class="details-column"><div id="chart-slot"></div><div id="evaluation-slot"></div><div id="log-slot"></div></div><div class="details-column"><div id="summary-slot"></div><div id="journal-slot"></div><div id="package-slot"></div><div id="plan-slot"></div><div id="reference-slot"></div></div></div>`;
+    ? `<section id="hero-slot" data-task="${esc(task.id)}"></section><div id="experiment-navigation-slot"></div><div id="protocol-slot"></div><div id="decision-slot"></div><div id="guided-slot"></div><div class="experiment-run-details" id="experiment-run-details"><div id="execution-plan-slot"></div><div id="result-slot"></div><div id="chart-slot"></div></div><div id="log-slot"></div><details class="experiment-records"><summary>研究资料与稿件</summary><div class="details"><div class="details-column"><div id="summary-slot"></div><div id="evaluation-slot"></div><div id="plan-slot"></div></div><div class="details-column"><div id="journal-slot"></div><div id="package-slot"></div><div id="reference-slot"></div></div></div></details>`
+    : `<section id="hero-slot" data-task="${esc(task.id)}"></section><div id="reproduction-slot"></div><div id="protocol-slot"></div><div id="decision-slot"></div><div id="execution-plan-slot"></div><div id="result-slot"></div><div id="guided-slot"></div><div class="details"><div class="details-column"><div id="chart-slot"></div><div id="evaluation-slot"></div><div id="log-slot"></div></div><div class="details-column"><div id="summary-slot"></div><div id="journal-slot"></div><div id="package-slot"></div><div id="plan-slot"></div><div id="reference-slot"></div></div></div>`;
   if (setSection('workspace', frame)) {
-    for (const key of ['hero-slot', 'experiment-navigation-slot', 'reproduction-slot', 'decision-slot', 'execution-plan-slot', 'result-slot', 'guided-slot', 'chart-slot', 'evaluation-slot', 'log-slot', 'summary-slot', 'journal-slot', 'package-slot', 'plan-slot', 'reference-slot']) sections.delete(key);
+    for (const key of ['hero-slot', 'experiment-navigation-slot', 'reproduction-slot', 'protocol-slot', 'decision-slot', 'execution-plan-slot', 'result-slot', 'guided-slot', 'chart-slot', 'evaluation-slot', 'log-slot', 'summary-slot', 'journal-slot', 'package-slot', 'plan-slot', 'reference-slot']) sections.delete(key);
   }
   if (workbench) $('experiment-run-details').hidden = selectedExperimentStage(task) !== 'runtime';
   renderHero(task);
   renderReproduction(task);
-  renderDecision(task);
+  if (renderProtocol(task)) setSection('decision-slot', '');
+  else renderDecision(task);
   renderExecutionPlan(task);
   renderExperimentResult(task);
   renderGuided(task);
@@ -600,6 +604,127 @@ function renderHero(task) {
   setSection('hero-slot', `<article class="panel hero"><div class="hero-top"><div><div class="badge-row">${archivedBadge}<span class="badge badge-${esc(task.status)}"><span class="status-dot"></span>${esc(status)}</span><span class="badge">${esc(modeLabels[task.mode] || task.mode)}</span>${budgetLabel}${serviceBadge}${gpuBadge}</div><h2>${esc(task.title)}</h2><p class="hero-goal">${esc(task.goal)}</p></div><div class="hero-actions">${packageButton}${draftButton}${logButton}${stopButton}${taskLifecycleActions(task)}</div></div><div class="hero-progress"><div class="progress-label"><span>${esc(task.phase || '研究进度')}</span><span class="progress-value">${progressText}</span></div><div class="progress-track${indefinite ? ' indeterminate' : ''}" role="progressbar" aria-label="研究进度" ${percent === null ? '' : `aria-valuenow="${percent}"`}><span class="progress-fill" ${indefinite ? '' : `style="width:${percent || 0}%"`}></span></div></div></article>`);
 }
 
+function renderProtocol(task) {
+  const g = task.guided;
+  const state = g?.experimentProtocol;
+  const manage = g?.canManageProtocol && !task.archivedAt;
+  const pending = g?.protocolPending && !task.archivedAt && ['decision', 'guided_error'].includes(task.status);
+  const refreshButton = manage ? `<button type="button" class="button secondary" data-action="prepare-protocol">${state ? '重新补全协议' : '补全实验协议'}</button>` : '';
+  if (!pending) {
+    const frozen = state?.status === 'frozen';
+    const entries = frozen ? [...Object.entries(state.parameters), ...Object.entries(state.models)] : [];
+    const summary = frozen ? `<details class="protocol-summary"><summary>实验协议 · ${g.protocolCurrent ? '已冻结' : '需复核'} · ${esc(state.hash.slice(0, 12))}</summary>
+      <dl>${entries.map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(typeof value === 'string' ? value : JSON.stringify(value))}</dd>`).join('')}</dl>
+      <p>确认时间 ${esc(timeLabel(state.confirmedAt))} · 修改协议后须重新审核代码。</p>${refreshButton}</details>` : '';
+    setSection('protocol-slot', summary);
+    return false;
+  }
+  if (!manage && g.stage !== 'protocol_review') {
+    setSection('protocol-slot', '');
+    return false;
+  }
+  if (state?.status !== 'review' || !g.protocolCurrent) {
+    const labels = guidedList(g.inputRequirements?.requirements).filter(r => ['protocol', 'model'].includes(r.role)
+      && (!r.routeId || r.routeId === g.evaluationRoute?.id)).map(r => r.label);
+    setSection('protocol-slot', `<section class="decision-panel"><h3>${icon('plan')}实验协议待核对</h3>
+      <p>${state ? '研究条件或待确认项已变化，原有决定已保留供复核。' : 'Agent 将核对旧任务的配置、文献依据和模型别名。待核对项包括'}
+      ${esc(labels.join('、'))}</p><div>${refreshButton}</div></section>`);
+    return true;
+  }
+  const fields = state.rows.map((row, index) => `<div class="protocol-field">
+    <label for="protocol-${index}">${esc(row.title)} <code>${esc(row.key)}</code></label>
+    <p>${esc(row.detail)}</p>
+    <textarea id="protocol-${index}" required maxlength="2000" rows="3" data-protocol-field="${esc(row.key)}" placeholder="请输入确认值或具体的执行规则">${esc(row.draftValue ?? row.value)}</textarea>
+    <small>${esc(row.source)}${row.quote ? ' · “' + esc(row.quote) + '”' : ''}</small><p>${esc(row.impact)}</p>
+  </div>`).join('');
+  const models = state.bindings.map((row, slot) => `<div class="protocol-field protocol-model" data-protocol-model="${esc(row.alias)}">
+    <strong>模型别名 · ${esc(row.alias)}</strong><p>${esc(row.detail)}</p>
+    ${row.interfaceLabel ? `<p>确认后核验 · ${esc(row.interfaceLabel)}</p>` : ''}
+    <div class="model-suggestions">${guidedList(row.recommendations).map((item, index) => `
+      <article class="model-suggestion">
+        <strong>${index === 0 ? '首选' : '候选 ' + (index + 1)} · ${esc(item.repoId)}</strong>
+        <code title="${esc(item.revision)}">${esc(item.revision || '版本待核实')}</code>
+        <small>${esc(item.sources.join(' · '))}</small>
+        <p>${esc(item.verification)}${item.local ? '，优先复用' : ''}</p>
+        ${item.reason ? `<p>Agent 建议 · ${esc(item.reason)}</p>` : ''}
+        <button type="button" class="button secondary" data-action="select-protocol-model" data-choice="${index}">采用此候选</button>
+      </article>`).join('')}</div>
+    <small data-selection-hint>${row.recommendations ? esc(row.reason) : '旧版草案可点击「查找并推荐模型」，已填写的研究参数会保留。'}</small>
+    <datalist id="protocol-model-options-${slot}">${[...new Set(guidedList(row.recommendations).map(m => m.repoId))].map(id => `<option value="${esc(id)}"></option>`).join('')}</datalist>
+    <label>模型仓库<input data-protocol-repo list="protocol-model-options-${slot}" value="${esc(row.repoId)}" maxlength="193" required placeholder="组织/模型名"></label>
+    <label>固定版本<input data-protocol-pin value="${esc(row.revision)}" pattern="[0-9a-f]{40}" maxlength="40" placeholder="留空仅适用于暂无固定版本的仓库"></label>
+    <small>无指定版本时，首次核验将锁定仓库提交。核验通过后才可运行。</small>
+  </div>`).join('');
+  setSection('protocol-slot', `<section class="protocol-panel panel" aria-label="确认实验协议">
+    <h3>${icon('plan')}确认实验协议</h3><p>${state.rows.length} 项研究参数 · ${state.bindings.length} 个模型映射 · ${esc(state.model || '手动核对')}</p>
+    <p>建议值可修改。请核对引文是否支持这些取值，尤其是数据划分、评分和预算。确认后仅对当前任务生效。</p>
+    ${state.warning ? `<p class="protocol-warning">${esc(state.warning)}</p>` : ''}
+    ${state.selectionWarning ? `<p class="protocol-warning">${esc(state.selectionWarning)}</p>` : ''}
+    <form id="protocol-form" data-task="${esc(task.id)}" data-id="${esc(state.id)}">
+      <div class="protocol-fields">${fields}</div>
+      ${state.bindings.length ? `<div class="protocol-actions"><button type="button" class="button secondary" data-action="recommend-protocol" ${manage ? '' : 'disabled'}>查找并推荐模型</button><small>只更新模型候选，保留上方的研究参数。</small></div>
+      <div class="protocol-fields">${models}</div>` : ''}
+      <div class="protocol-actions"><button type="button" class="button primary" data-action="confirm-protocol" ${manage ? '' : 'disabled'}>确认并冻结协议，生成代码送审</button>${refreshButton}</div>
+      <small>不会立即运行实验。核验失败时会保留研究记录和原代码。</small>
+    </form></section>`);
+  return true;
+}
+
+document.addEventListener('change', event => {
+  if (!event.target.matches?.('[data-protocol-repo]')) return;
+  const field = event.target.closest('[data-protocol-model]');
+  const state = view.detail?.guided?.experimentProtocol;
+  const row = state?.bindings.find(m => m.alias === field.dataset.protocolModel);
+  const repo = event.target.value.trim();
+  const choices = guidedList(row?.recommendations).filter(m => m.repoId === repo);
+  const pins = choices.length ? choices.map(m => m.revision) : state?.options.find(m => m.repoId === repo)?.pins;
+  field.querySelector('[data-protocol-pin]').value = pins?.length === 1 ? pins[0] : '';
+  field.querySelector('[data-selection-hint]').textContent = '请核对仓库和固定版本，确认后会再次验证。';
+});
+
+function selectProtocolModel(button) {
+  const field = button.closest('[data-protocol-model]');
+  const state = view.detail?.guided?.experimentProtocol;
+  if (!field || state?.status !== 'review' || state.id !== $('protocol-form')?.dataset.id) return;
+  const row = state.bindings.find(item => item.alias === field.dataset.protocolModel);
+  const choice = row?.recommendations?.[Number(button.dataset.choice)];
+  if (!choice) return;
+  field.querySelector('[data-protocol-repo]').value = choice.repoId;
+  field.querySelector('[data-protocol-pin]').value = choice.revision;
+  field.querySelector('[data-selection-hint]').textContent = '已填入 ' + choice.repoId + '，确认协议后才会绑定。';
+}
+
+async function submitProtocol(task, confirm, recommend = false) {
+  if (!task?.guided?.canManageProtocol) return;
+  const key = 'protocol:' + task.id;
+  if (busy.has(key)) return;
+  let body = { action: 'prepare' };
+  const form = $('protocol-form');
+  if (recommend) {
+    if (!form || form.dataset.task !== task.id) return;
+    body = { action: 'recommend', id: form.dataset.id,
+      values: Object.fromEntries([...form.querySelectorAll('[data-protocol-field]')].map(e => [e.dataset.protocolField, e.value])) };
+  } else if (confirm) {
+    if (!form || form.dataset.task !== task.id || !form.reportValidity()) return;
+    body = { action: 'confirm', id: form.dataset.id, confirmed: true,
+      values: Object.fromEntries([...form.querySelectorAll('[data-protocol-field]')].map(e => [e.dataset.protocolField, e.value.trim()])),
+      models: Object.fromEntries([...form.querySelectorAll('[data-protocol-model]')].map(e => [e.dataset.protocolModel, {
+        repoId: e.querySelector('[data-protocol-repo]').value.trim(), revision: e.querySelector('[data-protocol-pin]').value.trim()
+      }])) };
+  } else if (form && !window.confirm('重新补全会替换尚未确认的草案，是否继续？')) return;
+  const epoch = authEpoch;
+  busy.add(key);
+  try {
+    await request(`/api/tasks/${encodeURIComponent(task.id)}/protocol`, body, true, enqueueTimeoutMs);
+    if (epoch !== authEpoch) return;
+    experimentStageSelections.delete(task.id);
+    await refresh();
+    showToast(recommend ? '正在核对历史与共享模型' : confirm ? '协议已冻结，准备生成代码送审' : '已安排 Agent 核对实验协议');
+  } finally {
+    busy.delete(key);
+  }
+}
+
 function renderDecision(task) {
   const decision = task.decision;
   if (!decision?.question || task.status !== 'decision' || (task.guided?.canManageBaseline || task.guided?.canReviewCandidate)) {
@@ -610,7 +735,12 @@ function renderDecision(task) {
     setSection('decision-slot', `<section class="decision-panel"><h3>${icon('decision')}研究决策记录</h3><p>${esc(decision.question)}</p></section>`);
     return;
   }
-  const options = Array.isArray(decision.options) ? decision.options : [];
+  let options = Array.isArray(decision.options) ? decision.options : [];
+  if (task.guided?.stage === 'data_error' && guidedList(task.guided.missingResources).some(
+    row => ['events', 'data'].includes(row.kind) && !row.decision)) {
+    options = options.map(option => option.id === 'revise' ? { ...option, label: '重新规划依赖并继续',
+      description: '复核已有输入，补齐实验中生成的步骤，保留已确认的研究方案。' } : option);
+  }
   const commandField = !task.guided && task.mode !== 'demo' && options.some((option) => option.id === 'revise') ? '<label class="revision-label">下一轮实验命令（可选）<input id="revised-command" maxlength="10000" placeholder="留空时用原命令继续验证"></label>' : '';
   const routes = guidedList(task.guided?.inputRequirements?.routes);
   const previousRoute = $('evaluation-route-select');
@@ -1468,7 +1598,7 @@ function reviewDecisionChatSources(task) {
   openTaskDatasetSources(task, changes);
 }
 
-function openTaskDatasetSources(task, suggested = new Map()) {
+function openTaskDatasetSources(task, suggested = new Map(), requiredAlias = '') {
   if (!task.guided?.canEditDatasetSources || busy.has('decide') || $('task-dataset-sources-dialog')) return;
   const datasets = task.guided.datasets;
   const preparing = task.guided.stage === 'data_error';
@@ -1477,16 +1607,28 @@ function openTaskDatasetSources(task, suggested = new Map()) {
   dialog.id = 'task-dataset-sources-dialog';
   dialog.className = 'editing-dialog';
   dialog.setAttribute('aria-labelledby', 'task-dataset-sources-title');
-  const fields = datasets.map(({ name, source }, index) => `<label>${esc(name)}<input name="source-${index}" value="${esc(suggested.get(name) || source)}" maxlength="1600" placeholder="https://… 或 /data/…" spellcheck="false" required></label>`).join('');
+  const fields = datasets.map(({ name, source }, index) => `<div class="selected-source-row">
+    <label>${esc(name)}<input name="source-${index}" value="${esc(suggested.get(name) || source)}" maxlength="1600" placeholder="https://… 或 /data/…" spellcheck="false" required></label>
+    <button type="button" class="button secondary" data-remove-source="${index}" aria-label="移除 ${esc(name)}">移除</button>
+  </div>`).join('');
   const help = suggested.size ? '已带入对话建议，请核对数据集、任务类型和评测划分。' : '填写公开 HTTPS 直链，或实验服务器上文件或目录的 Linux 绝对路径。';
-  const additions = datasets.length < datasetSelectionLimit
-    ? '<section class="manual-dataset-panel" aria-label="新增实验输入"><div class="github-dataset-heading"><h4>新增实验输入</h4><button type="button" class="button secondary" data-add-source>添加文件或目录</button></div><div class="manual-dataset-rows" data-added-sources></div></section>'
-    : '';
+  const additions = `<section class="manual-dataset-panel" aria-label="新增实验输入">
+    <div class="github-dataset-heading"><h4>新增实验输入</h4><button type="button" class="button secondary" data-add-source>添加文件或目录</button></div>
+    <div class="manual-dataset-rows" data-added-sources></div>
+  </section>`;
   const regenerateOption = task.guided.design
     ? '<label class="check-label"><input type="checkbox" name="regenerate">继续验证时按已确认的输入重新生成实验代码</label>' : '';
   dialog.innerHTML = `<form id="task-dataset-sources-form" method="post">
     <header class="dialog-head"><div><h2 id="task-dataset-sources-title">补充或更换数据来源</h2><p>${help}平台会先复用实验服务器上的文件，再下载和上传缺失的数据。</p></div></header>
-    <div class="dialog-body">${fields}${additions}${regenerateOption}<p id="task-dataset-sources-error" class="form-error" role="alert" hidden></p></div>
+    <div class="dialog-body">
+      <section class="manual-dataset-panel" aria-label="已选数据来源">
+        <div class="github-dataset-heading"><h4>已选数据来源</h4><span data-source-count aria-live="polite"></span></div>
+        <p>保存后仅移除本任务的绑定，不会删除服务器文件或共享缓存。请至少保留一个数据来源。</p>
+        ${fields}
+        <p data-mapping-warning role="status" hidden></p>
+      </section>
+      ${additions}${regenerateOption}<p id="task-dataset-sources-error" class="form-error" role="alert" hidden></p>
+    </div>
     <footer class="dialog-foot"><button type="button" class="button secondary" data-action="close">取消</button><button type="submit" class="button secondary">仅保存</button><button type="submit" class="button primary" value="retry">${retryLabel}</button></footer>
   </form>`;
   document.body.append(dialog);
@@ -1495,49 +1637,87 @@ function openTaskDatasetSources(task, suggested = new Map()) {
   const cancelButton = dialog.querySelector('[data-action="close"]');
   const addButton = dialog.querySelector('[data-add-source]');
   const addedSources = dialog.querySelector('[data-added-sources]');
-  if (addButton) {
-    addButton.addEventListener('click', () => {
-      const row = document.createElement('div');
-      row.className = 'manual-dataset-row';
-      row.innerHTML = '<label>数据地址<input data-addition-source maxlength="1600" placeholder="https://… 或 /data/…" spellcheck="false"></label><label>数据别名（可选）<input data-addition-name maxlength="64" placeholder="留空自动生成" spellcheck="false"></label><button type="button" class="button secondary">移除</button>';
-      row.querySelector('button').addEventListener('click', () => { row.remove(); addButton.disabled = false; });
-      addedSources.append(row);
-      addButton.disabled = datasets.length + addedSources.children.length >= datasetSelectionLimit;
-      row.querySelector('input').focus();
+  const removed = new Set();
+  const plan = task.guided.executionPlan || {};
+  const mapped = new Set([...guidedList(plan.inputs).map((item) => item.alias), plan.oasisConfig]);
+  const updateSelection = () => {
+    const count = datasets.length - removed.size + addedSources.children.length;
+    addButton.disabled = count >= datasetSelectionLimit;
+    dialog.querySelector('[data-source-count]').textContent = `共 ${count}/${datasetSelectionLimit} 项 · 待移除 ${removed.size} 项`;
+    const affected = [...removed].map((index) => datasets[index].name).filter((name) => mapped.has(name));
+    const warning = dialog.querySelector('[data-mapping-warning]');
+    warning.hidden = !affected.length;
+    warning.textContent = affected.length ? `运行计划正在使用「${affected.join('、')}」。移除后将清除对应的输入映射。要保留映射，请沿用原别名更换地址。` : '';
+    $('task-dataset-sources-error').hidden = true;
+  };
+  for (const button of dialog.querySelectorAll('[data-remove-source]')) {
+    const index = Number(button.dataset.removeSource);
+    const row = button.closest('.selected-source-row');
+    button.addEventListener('click', () => {
+      if (removed.has(index)) removed.delete(index);
+      else removed.add(index);
+      const pending = removed.has(index);
+      row.classList.toggle('pending-removal', pending);
+      row.querySelector('input').disabled = pending;
+      button.textContent = pending ? '撤销移除' : '移除';
+      button.setAttribute('aria-label', `${button.textContent} ${datasets[index].name}`);
+      updateSelection();
     });
   }
+  addButton.addEventListener('click', () => {
+    const row = document.createElement('div');
+    row.className = 'manual-dataset-row';
+    row.innerHTML = '<label>数据地址<input data-addition-source maxlength="1600" placeholder="https://… 或 /data/…" spellcheck="false"></label><label>数据别名（可选）<input data-addition-name maxlength="64" placeholder="留空自动生成" spellcheck="false"></label><button type="button" class="button secondary">移除</button>';
+    row.querySelector('button').addEventListener('click', () => { row.remove(); updateSelection(); });
+    addedSources.append(row);
+    updateSelection();
+    row.querySelector('input').focus();
+  });
+  updateSelection();
   dialog.addEventListener('cancel', (event) => { if (submitButton.disabled) event.preventDefault(); });
   dialog.addEventListener('close', () => dialog.remove());
   handleForm('task-dataset-sources-form', 'task-dataset-sources-error', async (_form, data, submitter) => {
     const retry = submitter === retryButton;
     const regenerate = retry && data.regenerate === 'on';
-    const changes = datasets.map(({ name, source }, index) => ({ name, currentSource: source, source: data[`source-${index}`].trim() }))
-      .filter(({ currentSource, source }) => currentSource !== source);
-    const additions = normalizeManualDatasets(Array.from(addedSources?.children || [], (row) => ({
+    const removals = [...removed].map((index) => ({ name: datasets[index].name, currentSource: datasets[index].source }));
+    const kept = datasets.flatMap(({ name, source }, index) => removed.has(index) ? []
+      : [{ name, currentSource: source, source: data[`source-${index}`].trim() }]);
+    const changes = kept.filter(({ currentSource, source }) => currentSource !== source);
+    const additions = normalizeManualDatasets(Array.from(addedSources.children, (row) => ({
       name: row.querySelector('[data-addition-name]').value,
       source: row.querySelector('[data-addition-source]').value,
-    })));
-    const existingNames = new Set(datasets.map(({ name }) => name.toLowerCase()));
-    if (additions.some(({ name }) => existingNames.has(name.toLowerCase()))) throw new Error('新增数据的别名须与现有别名区分。');
-    if (!changes.length && !additions.length && !regenerate) {
-      if (retry) throw new Error('请填写要补充或更换的数据来源。');
+    })), kept.map(({ name }) => name));
+    if (removals.length && !kept.length && !additions.length) throw new Error('请先添加替代的数据来源，或撤销移除，至少保留一项。');
+    if (kept.length + additions.length > datasetSelectionLimit) throw new Error('已选数据来源合计最多 16 条。');
+    if (!changes.length && !additions.length && !removals.length && !regenerate) {
+      if (retry) throw new Error('请先补充、更换或移除数据来源。');
       dialog.close();
       return;
     }
     cancelButton.disabled = true;
     retryButton.disabled = true;
+    dialog.querySelector('.dialog-body').inert = true;
     try {
-      await request(`/api/tasks/${encodeURIComponent(task.id)}/dataset-sources`, { changes, additions, retry, regenerate });
+      await request(`/api/tasks/${encodeURIComponent(task.id)}/dataset-sources`, { changes, additions, removals, retry, regenerate });
       dialog.close();
       await refresh();
       showToast(regenerate ? '已安排按当前输入重新生成实验代码' : !retry ? '数据来源已更新'
         : preparing ? '数据来源已更新，已提交数据与模型准备' : '数据来源已更新，已提交继续验证');
     } finally {
+      dialog.querySelector('.dialog-body').inert = false;
       cancelButton.disabled = false;
       retryButton.disabled = false;
     }
   });
   dialog.showModal();
+  if (requiredAlias) {
+    const existing = datasets.findIndex((row) => row.name === requiredAlias);
+    if (existing >= 0) dialog.querySelector(`input[name="source-${existing}"]`).focus();
+    else if (!addButton.disabled) {
+      addButton.click();
+      addedSources.querySelector('[data-addition-name]').value = requiredAlias;
+    }
+  }
   if (suggested.size) {
     const index = datasets.findIndex(({ name }) => suggested.has(name));
     dialog.querySelector(`input[name="source-${index}"]`)?.focus({ preventScroll: true });
@@ -1667,7 +1847,7 @@ function openTaskExecutionPlan(task) {
 const guidedStageLabels = {
   literature: '检索与分析文献', choose: '选择研究点', data: '准备数据与模型', baseline: '重现文献方法',
   baseline_error: '文献方法重现待处理', baseline_review: '文献方法重现待处理', design: '实现新方法',
-  candidate_review: '等待审核新方法代码', deploy: '部署实验代码',
+  protocol_review: '核对实验协议', candidate_review: '等待审核新方法代码', deploy: '部署实验代码',
   run: '运行实验', finished: '研究流程结束', literature_error: '文献分析待继续', data_error: '数据与模型准备待重试', design_error: '新方法实现待继续',
 };
 const experimentStages = {
@@ -1685,7 +1865,7 @@ function activeExperimentStage(task) {
   const guided = task.guided;
   const stage = task.status === 'stopped' && guided.resumeStage ? guided.resumeStage : guided.stage;
   if (['baseline', 'baseline_error', 'baseline_review'].includes(stage)) return 'baseline';
-  if (['design', 'design_error', 'candidate_review'].includes(stage)) return 'candidate';
+  if (['design', 'design_error', 'candidate_review', 'protocol_review'].includes(stage)) return 'candidate';
   if (stage === 'deploy' || stage === 'run' || (stage === 'finished' && (guided.design || guided.experimentResult?.executionReached))) {
     return 'runtime';
   }
@@ -1820,6 +2000,36 @@ function guidedMediaVerification(check, evidence) {
   return `<br>${esc(statuses[check.status] || '视频核验待处理')}${count}${paths}${cutoff}${detail ? `<br>${esc(detail)}` : ''}${path}`;
 }
 
+function dependencyDiagram(guided, scope) {
+  const plan = guided.dependencyPlan;
+  if (!plan || scope === 'baseline') return '';
+  const progress = guided.dependencyProgress || {};
+  const pilot = progress['@pilot'];
+  const states = { passed: '已通过', failed: '未通过', running: '正在执行', built: '已生成并核验',
+    reused: '已复用并核验', initialized: '已初始化' };
+  const stage = { freeze: '冻结', run: '运行', report: '报告' };
+  const badge = row => `<span class="dep-status" data-status="${esc(row?.status || '')}">${esc(states[row?.status] || '待执行')}${row?.count ? ' · ' + esc(row.count) + ' 条' : ''}</span>`;
+  const aliases = rows => rows.map(name => `<code>${esc(name)}</code>`).join(' ');
+  const edges = guidedList(plan.nodes).map(node => {
+    const state = node.delivery === 'state';
+    return `<li>
+      <div class="dep-path"><span>${aliases(guidedList(node.inputs)) || '独立初始化'}</span><span aria-label="生成">→</span><code>${esc(node.alias)}</code></div>
+      <div class="dep-title"><strong>${esc(node.label)}</strong>${badge(progress[node.alias])}</div>
+      <small>第 ${esc(node.level)} 层 · ${esc(stage[node.stage])} · ${state ? '内存状态，按组初始化' : node.manifest ? '冻结清单' : '派生文件'}</small>
+      <p>${esc(node.method)}</p>${state ? '' : `<code>${esc(node.output)}</code>`}
+    </li>`;
+  }).join('');
+  const inputs = guidedList(plan.external).map(row => row.alias);
+  const pending = guidedList(guided.missingResources).filter(row => row.dependencyIssue).length;
+  return `<section class="dependency-diagram" aria-label="实验依赖图">
+    <div class="dep-title"><strong>小样本预实验</strong>${badge(pilot)}</div>
+    <p>正式运行前检查最多 ${esc(plan.pilot.groups)} 组、${esc(plan.pilot.samples)} 个样本。预实验指标不计入研究结果。</p>
+    <details${scope === 'runtime' ? '' : ' open'}><summary>实验依赖图 · ${guidedList(plan.nodes).length} 个已规划步骤${pending ? ' · ' + pending + ' 个待核对' : ''}</summary>
+      ${inputs.length ? `<div class="dep-inputs">外部输入　${aliases(inputs)}</div>` : ''}
+      ${edges ? `<ol>${edges}</ol>` : pending ? '<p>内部步骤仍在等待校验，详见本面板的缺项记录。</p>' : '<p>直接使用外部输入。</p>'}
+    </details></section>`;
+}
+
 function guidedResourceSummary(guided, scope = '') {
   const labels = { data: '数据', video: '视频与帧', model: '模型', baseline: '原始基线', scorer: '评测实现', code: '程序', config: '配置', events: '事件记录', labels: '独立标注', generator: '生成器', unknown: '其他资源' };
   const runtimeKinds = new Set(['model', 'scorer', 'code', 'generator']);
@@ -1853,7 +2063,11 @@ function guidedResourceSummary(guided, scope = '') {
     const check = row.kind === 'video' && findCheck(row);
     const status = check ? guidedMediaVerification(check, row.evidence)
       : ` · ${esc(row.status || '待核实来源或版本')}${row.evidence ? `<br>${esc(row.evidence)}` : ''}`;
-    return `<li><strong>${esc(row.label)}</strong> · ${esc(labels[row.kind] || row.kind)}${status}</li>`;
+    const advice = row.action ? `<br>${esc(row.action)}` : '';
+    const bind = row.decision === 'annotation' && row.alias && guided.canEditDatasetSources
+      ? `<br><button type="button" class="button secondary" data-action="bind-annotation" data-id="${esc(row.alias)}">补充标注 · ${esc(row.alias)}</button>` : '';
+    const subject = row.dependencyIssue ? `内部步骤 · <code>${esc(row.alias)}</code>${row.stage ? ' · ' + esc(row.stage) : ''}` : esc(labels[row.kind] || row.kind);
+    return `<li><strong>${esc(row.label)}</strong> · ${subject}${status}${advice}${bind}</li>`;
   });
   const waiting = requirements.filter(({ id }) => !listed.has(id)).map((row) => {
     if (row.alias && guided.verifiedAnnotationInputs?.[row.id] === row.alias) {
@@ -1865,10 +2079,18 @@ function guidedResourceSummary(guided, scope = '') {
   });
   const otherChecks = checks.filter((check) => !renderedChecks.has(check)).map((check) =>
     `<li><strong>${esc(check.label || check.alias)}</strong>${guidedMediaVerification(check)}</li>`);
-  const entries = [...automatic, ...missing, ...waiting, ...otherChecks];
+  const diagram = dependencyDiagram(guided, scope);
+  const outputs = guidedList(guided.derivedArtifacts).filter((row) => !diagram && inScope(row.kind)).map((row) =>
+    `<li><strong>${esc(row.label)}</strong> · 由实验代码生成<br>输入 ${esc(guidedList(row.inputs).join('、'))} · 输出 <code>${esc(row.output)}</code><br>${esc(row.method)}</li>`);
+  const suggestions = !scope || scope === 'data' ? guidedList(guided.resourceSuggestions).map((row) =>
+    `<li>${outboundLink(row.source, row.repoId)} · ${esc(row.origin)}</li>`) : [];
+  const references = suggestions.length ? `<details><summary>其他数据来源 · 仅供参考（${suggestions.length}）</summary>
+    <p>这些链接未授权，平台不会自动下载。需要使用时，请在「补充或更换数据来源」中添加具体文件或服务器目录。</p>
+    <ul class="submission-list">${suggestions.join('')}</ul></details>` : '';
+  const entries = [...automatic, ...outputs, ...missing, ...waiting, ...otherChecks];
   const routeNote = route && (!scope || scope === 'data') ? `<p>本轮评测路线　${esc(route.label)}</p>` : '';
-  return entries.length || routeNote
-    ? `<section class="guided-server-directories" aria-label="${title}"><h4>${title}</h4>${routeNote}${entries.length ? `<ul class="submission-list">${entries.join('')}</ul>` : ''}</section>` : '';
+  return entries.length || routeNote || references || diagram
+    ? `<section class="guided-server-directories" aria-label="${title}"><h4>${title}</h4>${routeNote}${entries.length ? `<ul class="submission-list">${entries.join('')}</ul>` : ''}${diagram}${references}</section>` : '';
 }
 
 function guidedDatasetInspection(guided) {
@@ -2134,8 +2356,8 @@ function nameFromDatasetSource(source) {
   return decoded.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '').slice(0, 64) || 'dataset';
 }
 
-function normalizeManualDatasets(rows) {
-  const usedNames = new Set();
+function normalizeManualDatasets(rows, reservedNames = []) {
+  const usedNames = new Set(reservedNames.map((name) => name.toLowerCase()));
   const usedSources = new Set();
   const inputs = rows.map(({ name, source }) => ({ name: name.trim(), source: source.trim() })).filter((row) => row.name || row.source);
   for (const { name } of inputs) {
@@ -2256,7 +2478,9 @@ function guidedDirectionText(direction) {
     ['初步论文题目', direction.paperTitle], [references.length > 1 ? '综合参考' : '主要参考', references.length ? references : direction.referencePaperTitle],
     ['研究缺口', direction.researchGap || direction.gap],
     ['关键词', direction.keywords], ['拟验证的创新点', direction.novelty],
-    ['可行性', direction.feasibility], ['实验', direction.experiment],
+    ['可行性', direction.feasibility], ['数据可得性', direction.dataReadiness?.availability],
+    ['实验中生成', direction.dataReadiness?.derive], ['标注成本', direction.dataReadiness?.annotationCost],
+    ['备选方案', direction.dataReadiness?.fallback], ['实验', direction.experiment],
   ].map(([label, value]) => {
     const text = guidedText(value);
     if (!text.trim()) return '';
@@ -2500,12 +2724,13 @@ function guidedDesign(task, { workspace = false } = {}) {
 function modelAssetList(task) {
   const guided = task.guided;
   const rows = guidedList(guided.modelAssets);
-  const canPrepare = guided.canPrepareModels && !task.archivedAt;
+  const pending = guided.protocolPending && guided.canManageProtocol && !task.archivedAt;
+  const canPrepare = guided.canPrepareModels && !pending && !task.archivedAt;
   const disabled = busy.has('models-intervention:' + task.id) ? ' disabled' : '';
   const components = { weights: '权重', config: '配置', processor: '处理器', tokenizer: '分词器', checkpoint: '检查点' };
-  const actions = canPrepare ? `<div class="experiment-stage-actions">
+  const actions = pending ? `<p>请先在实验协议中确认模型和版本。</p><button type="button" class="button secondary" data-action="show-protocol">查看协议与模型推荐</button>` : canPrepare ? `<div class="experiment-stage-actions">
     <button type="button" class="button secondary" data-action="models-lookup"${disabled}>重新查找</button>
-    ${rows.some(row => row.status !== 'ready' && !row.issue) ? `<button type="button" class="button primary" data-action="models-download"${disabled}>下载缺失模型</button>` : ''}
+    ${rows.some(row => row.status !== 'ready' && !row.issue && row.repoId?.includes('/') && !row.repoId.startsWith('/')) ? `<button type="button" class="button primary" data-action="models-download"${disabled}>下载缺失模型</button>` : ''}
     <button type="button" class="button secondary" data-action="models-verify"${disabled}>重新核验</button></div>` : '';
   const list = rows.map(row => {
     const [state, caption] = ({ ready: ['ready', '已就绪'], blocked: ['attention', '待处理'],
@@ -4390,6 +4615,50 @@ function sameGpuTarget(form) {
     && form.elements.remoteUser.value.trim() === (view.settings.remoteUser || '').trim();
 }
 
+let codeSpaceProbe = null;
+
+function syncCodeSpace() {
+  const form = $('settings-form');
+  const fields = form.elements;
+  const changed = !sameGpuTarget(form) || fields.remotePassword.value || fields.clearRemotePassword.checked
+    || ['codeDir', 'remotePython'].some(key => fields[key].value.trim() !== (view.settings[key] || ''));
+  const hint = !fields.codeDir.value.trim() ? '保存代码目录后可查看可用磁盘空间。'
+    : changed ? '目录或连接设置已改动，请保存后重新查看可用空间。'
+      : Boolean(view.settings.remoteHost) !== Boolean(view.settings.remoteUser) ? '请补全并保存服务器地址和 SSH 用户。' : '';
+  if (hint) codeSpaceProbe = null;
+  const pending = codeSpaceProbe?.pending;
+  $('code-space-refresh').disabled = Boolean(hint || pending);
+  const message = hint || (pending ? '正在读取代码目录的可用磁盘空间…' : !codeSpaceProbe ? '点击刷新空间查看代码目录的可用容量。' : '');
+  const status = $('code-space-status');
+  if (message && status.textContent !== message) status.textContent = message;
+  return !hint && !pending;
+}
+
+async function refreshCodeSpace() {
+  if (!syncCodeSpace()) return;
+  const epoch = authEpoch;
+  const probe = codeSpaceProbe = { pending: true };
+  syncCodeSpace();
+  const status = $('code-space-status');
+  try {
+    const result = await request('/api/settings/code-space', {}, true, 22000);
+    if (epoch !== authEpoch || codeSpaceProbe !== probe) return;
+    if (!Number.isFinite(result.freeBytes) || result.freeBytes < 0) throw new Error('未读取到可用磁盘空间。');
+    const value = document.createElement('strong');
+    const gb = result.freeBytes / 1_000_000_000;
+    value.textContent = gb > 0 && gb < 0.01 ? '< 0.01 GB' : `${gb.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} GB`;
+    const time = timeLabel(result.diskCheckedAt);
+    status.replaceChildren(`${result.remote ? '实验服务器' : '本机'}可用磁盘空间 `, value, time ? ` · ${time} 更新` : '');
+  } catch (error) {
+    if (epoch === authEpoch && codeSpaceProbe === probe) status.textContent = error.message;
+  } finally {
+    if (codeSpaceProbe === probe) {
+      probe.pending = false;
+      syncCodeSpace();
+    }
+  }
+}
+
 function checkedGpuUuids(form) {
   return Array.from(form.querySelectorAll('input[name="allowedGpuUuids"]:checked'), (input) => input.value);
 }
@@ -4553,6 +4822,7 @@ function openSettings() {
   githubProbe = null;
   renderGithubSettings();
   $('settings-dialog').showModal();
+  void refreshCodeSpace();
 }
 
 function showDraft(task, value) {
@@ -4638,28 +4908,49 @@ async function taskAction(action, option) {
   }
 }
 
+function updateTaskDeletionScope() {
+  const remote = $('task-delete-remote').checked;
+  $('task-delete-note').textContent = remote
+    ? '该目录下的实验代码、历次运行结果和其他文件将永久删除。共享数据和模型缓存会保留。取消勾选可保留整个项目目录。'
+    : '仅删除工作台中的任务。服务器项目目录及其中的所有文件都会保留。';
+  $('task-delete-submit').textContent = remote ? '删除任务和目录'
+    : $('task-delete-project').hidden ? '永久删除' : '仅删除本地任务';
+}
+
+$('task-delete-remote').addEventListener('change', updateTaskDeletionScope);
+
 function openTaskDeletion(task) {
   if (!task.canManageLifecycle || busy.has('task-lifecycle')) return;
   const form = $('task-delete-form');
   form.dataset.taskId = task.id;
+  const path = task.deletionProjectPath || '';
+  const target = task.guided?.target;
+  const server = target?.remoteHost ? `${target.remoteUser}@${target.remoteHost}:${target.remotePort}\n` : '';
+  form.dataset.projectPath = path;
+  $('task-delete-project').hidden = !path;
+  $('task-delete-remote').checked = Boolean(path);
+  $('task-delete-path').textContent = path ? server + path : '';
+  updateTaskDeletionScope();
   $('task-delete-name').textContent = task.title;
   $('task-delete-error').hidden = true;
   $('task-delete-dialog').showModal();
 }
 
-async function changeTaskLifecycle(task, action) {
+async function changeTaskLifecycle(task, action, body = {}) {
   if (!task?.canManageLifecycle || busy.has('task-lifecycle')) return false;
   const epoch = authEpoch;
   const messages = { archive: '任务已归档', restore: '任务已恢复到未归档列表', delete: '任务已永久删除' };
   busy.add('task-lifecycle');
   render();
   try {
-    const body = action === 'delete' ? { confirm: true } : {};
-    const result = await request(`/api/tasks/${encodeURIComponent(task.id)}/${action}`, body, true, enqueueTimeoutMs);
+    const result = await request(`/api/tasks/${encodeURIComponent(task.id)}/${action}`, body, true,
+      body.deleteRemoteProject ? 150000 : enqueueTimeoutMs);
     if (epoch !== authEpoch) return false;
     await refresh();
     if (epoch !== authEpoch) return false;
-    showToast(result.cleanupPending ? '任务已删除，部分本地文件仍待清理' : messages[action]);
+    const message = { deleted: '任务和服务器项目目录已删除', kept: '任务已删除，服务器项目目录已保留',
+      absent: '任务已删除，服务器项目目录已不存在' }[result.remoteProject] || messages[action];
+    showToast(message + (result.cleanupPending ? '，部分本地文件仍待清理' : ''));
     return true;
   } finally {
     if (epoch === authEpoch) {
@@ -4769,6 +5060,12 @@ document.addEventListener('click', async (event) => {
     if (!session.authenticated) return;
     if (action === 'logout') {
       await logout();
+    } else if (action === 'select-protocol-model') {
+      selectProtocolModel(button);
+    } else if (action === 'show-protocol') {
+      $('protocol-slot')?.scrollIntoView({ block: 'start' });
+    } else if (['confirm-protocol', 'prepare-protocol', 'recommend-protocol'].includes(action)) {
+      await submitProtocol(view.detail, action === 'confirm-protocol', action === 'recommend-protocol');
     } else if (action === 'refresh-connections') {
       await checkConnections();
     } else if (action === 'task-scope') {
@@ -4931,6 +5228,8 @@ document.addEventListener('click', async (event) => {
       await interveneExperiment(view.detail, 'models', { action: action.slice(7) });
     } else if (action === 'edit-dataset-sources' && view.detail) {
       openTaskDatasetSources(view.detail);
+    } else if (action === 'bind-annotation' && view.detail) {
+      openTaskDatasetSources(view.detail, new Map(), button.dataset.id);
     } else if (action === 'edit-execution-plan' && view.detail) {
       openTaskExecutionPlan(view.detail);
     } else if (action === 'refresh-environment-space' && view.detail) {
@@ -5025,12 +5324,16 @@ handleForm('task-delete-form', 'task-delete-error', async (form) => {
   const task = view.tasks.find((entry) => entry.id === form.dataset.taskId);
   if (!task?.canManageLifecycle) throw new Error('当前无法删除该任务，请刷新任务状态后重试。');
   const dialog = form.closest('dialog');
-  const closeButtons = form.querySelectorAll('[data-action="close"]');
-  for (const button of closeButtons) button.disabled = true;
+  const controls = form.querySelectorAll('[data-action="close"], input');
+  const body = { confirm: true, deleteRemoteProject: $('task-delete-remote').checked,
+    expectedProjectPath: form.dataset.projectPath };
+  for (const control of controls) control.disabled = true;
+  $('task-delete-submit').textContent = body.deleteRemoteProject ? '正在清理服务器目录…' : '正在删除…';
   try {
-    if (await changeTaskLifecycle(task, 'delete')) dialog.close();
+    if (await changeTaskLifecycle(task, 'delete', body)) dialog.close();
   } finally {
-    for (const button of closeButtons) button.disabled = false;
+    for (const control of controls) control.disabled = false;
+    updateTaskDeletionScope();
   }
 });
 
@@ -5347,6 +5650,8 @@ $('task-form').elements.workflow.addEventListener('change', syncResearchWorkflow
 $('task-form').elements.reproductionMode.addEventListener('change', syncReproductionIntake);
 $('task-form').elements.evaluationMode.addEventListener('change', syncEvaluationMode);
 $('settings-form').addEventListener('input', syncGpuInventoryControls);
+$('settings-form').addEventListener('input', syncCodeSpace);
+$('code-space-refresh').addEventListener('click', refreshCodeSpace);
 $('github-settings').addEventListener('input', () => {
   githubProbe = null;
   const { githubToken, clearGithubToken } = $('settings-form').elements;
@@ -5450,6 +5755,8 @@ $('reproduction-dialog').addEventListener('cancel', (event) => {
 });
 $('settings-dialog').addEventListener('close', () => {
   githubProbe = null;
+  codeSpaceProbe = null;
+  $('code-space-status').replaceChildren();
   $('settings-form').reset();
 });
 $('log-audit-dialog').addEventListener('close', () => {

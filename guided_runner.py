@@ -14,7 +14,7 @@ import shlex
 import stat
 import time
 from datetime import datetime, timezone
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from asset_reuse import AssetReuseError, prepare_experiment_inputs
@@ -35,9 +35,12 @@ from model_reuse import model_search_targets, reuse_model_files, _matches_model
 from asset_reuse import prepare_shared_asset_root
 from remote_assets import scan_remote_assets
 from remote_conda import CONDA_PROBE
+import remote_project_cleanup
+import experiment_dependencies as dependencies
+import research_steps
 from resource_cache import stage_resolved_resources
 from resource_discovery import RESOURCE_LIMIT, RESOURCE_PHASE, media_annotation_contracts, published_media_time_policy
-from resource_requirements import RESOURCE_BLOCKER_LIMIT
+from resource_requirements import RESOURCE_BLOCKER_LIMIT, parse_resource_blocker
 from runner import STOPPED, _log, _run_environment, _ssh_operation, _stream_ssh
 
 
@@ -446,6 +449,33 @@ def report_output_directory(path):
     print("\n" + config["workflow"]["eventMarker"] + json.dumps({"outputPath": str(path)}), flush=True)
 
 
+def check_derived_outputs(output, workflow, stage="run"):
+    for item in workflow.get("derivedArtifacts", []):
+        if item.get("stage", "run") != stage:
+            continue
+        alias = item["alias"]
+        path = output / "derived" / (alias + ".jsonl")
+        try:
+            if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", alias)
+                    or path.parent.is_symlink() or not stat.S_ISREG(path.lstat().st_mode)):
+                raise ValueError()
+            count = 0
+            with path.open("rb") as stream:
+                while line := stream.readline(4 * 1024 * 1024 + 1):
+                    if len(line) > 4 * 1024 * 1024:
+                        raise ValueError()
+                    row = json.loads(line.decode("utf8"))
+                    if not isinstance(row, dict) or not row:
+                        raise ValueError()
+                    count += 1
+            if not count:
+                raise ValueError()
+        except (OSError, ValueError, RecursionError):
+            raise WorkflowSetupError(f"实验未按约定生成有效的 derived/{alias}.jsonl。"
+                                     "每行须为非空 JSON 对象，单行不超过 4 MB。请修正生成代码。") from None
+        print(f"已核验实验派生产物 derived/{alias}.jsonl，共 {count} 条记录。", flush=True)
+
+
 def terminate(child):
     try:
         os.killpg(child.pid, signal.SIGTERM)
@@ -465,7 +495,7 @@ def terminate(child):
         pass
 
 
-def run(argv, cwd, *, consume=None, hold_fds=()):
+def run(argv, cwd, *, consume=None, hold_fds=(), quiet=False):
     remaining()
     capture = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT} if consume is not None else {}
     child = subprocess.Popen(argv, cwd=cwd, env=environment, start_new_session=True,
@@ -475,8 +505,9 @@ def run(argv, cwd, *, consume=None, hold_fds=()):
             with child.stdout as output:
                 for line in iter(lambda: output.readline(8192), b""):
                     remaining()
-                    sys.stdout.buffer.write(line)
-                    sys.stdout.buffer.flush()
+                    if not quiet:
+                        sys.stdout.buffer.write(line)
+                        sys.stdout.buffer.flush()
                     consume(line)
         code = child.wait(timeout=remaining())
         if code:
@@ -667,14 +698,21 @@ try:
         environment["PATH"] = str(project_packages / "bin") + os.pathsep + environment.get("PATH", os.defpath)
     phase = "experiment execution"
     base_argv = [sys.executable, "-B", "-u", str(source_dir / "experiment.py")]
+    if workflow.get("dependencyPlan"):
+        pilot_workflow(workflow, base_argv)
     if workflow["plan"]["mode"] == "staged":
         execute_workflow(workflow, base_argv)
     else:
         result_dir.mkdir(mode=0o700)
         report_output_directory(result_dir)
         args = resolved_arguments(workflow["steps"][0], data_dir, "")
+        setup_dependencies(workflow, result_dir, "run")
         print("RESEARCH_GUIDED_RUN_BEGIN", flush=True)
         run([*base_argv, "--data-dir", str(data_dir), "--output-dir", str(result_dir), *args], source_dir)
+        verify_dependencies(workflow, result_dir, "run")
+except DependencyError as error:
+    print(f"DependencyError: {error}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
 except (RunDeadline, subprocess.TimeoutExpired):
     print("The experiment launcher stopped after its time limit or a stop request.", file=sys.stderr, flush=True)
     raise SystemExit(124)
@@ -900,6 +938,49 @@ def _project_location(settings):
     return directory.strip(), task_id
 
 
+def delete_guided_project(settings, path, asset_roots, stop, timeout=120):
+    """Remove an existing project without creating, searching for or guessing a directory."""
+    directory, task_id = _project_location(settings)
+    try:
+        remote_project_cleanup.project_name(task_id, path)
+    except remote_project_cleanup.Refused:
+        raise GuidedRunError("记录的项目路径与任务 ID 不符，已拒绝删除。") from None
+
+    def operation(client, send, abort, until):
+        facts = _select_python(settings, client, send, abort, until, mode="disk")
+        if facts == STOPPED or abort.is_set() or until - time.monotonic() < 5:
+            raise GuidedRunError("服务器未完成删除前的检查。")
+        payload = {"task_id": task_id, "path": path, "code_dir": directory,
+                   "asset_roots": asset_roots, "timeout": int(until - time.monotonic()) - 2}
+        source = Path(remote_project_cleanup.__file__).read_text(encoding="utf-8")
+        command = shlex.join([facts["pythonExecutable"], "-I", "-S", "-B", "-c", source, json.dumps(payload)])
+        results = []
+
+        def receive(event):
+            line = event.get("message", "")
+            if event["kind"] == "log" and line.startswith("RESEARCH_PROJECT_CLEANUP "):
+                results.append(line.split(" ", 1)[1])
+
+        status = _stream_ssh(client, command, receive, abort, until)
+        if status != 0 or len(results) != 1:
+            raise GuidedRunError("未收到服务器项目目录清理结果，请核对目录后重试。")
+        result = results[0]
+        if result not in {"deleted", "absent"}:
+            raise GuidedRunError({
+                "owner": "项目目录或任务归属标记不匹配，已拒绝删除。",
+                "path": "项目目录位置异常或已发生变化，已停止删除。",
+                "assets": "项目目录与共享资产目录重叠，已拒绝删除。",
+                "mount": "项目目录包含独立挂载点，已停止删除。",
+            }.get(result, "未能完成服务器目录清理，请检查目录权限及文件占用。"))
+        return result
+
+    result = _protected_ssh(settings, lambda _: None, stop, time.monotonic() + timeout,
+                            operation, "删除服务器项目目录", runs_process=False)
+    if result not in ("deleted", "absent"):
+        raise GuidedRunError("服务器项目目录删除结果未确认。")
+    return result
+
+
 def _create_project(sftp, directory, task_id):
     if directory in {"~", "~/"}:
         directory = "."
@@ -1104,6 +1185,7 @@ def prepare_route_media(settings, datasets, prepared, requirements, emit, stop, 
             sftp.get_channel().settimeout(max(0.1, min(12, until - time.monotonic())))
             directory, task_id = _project_location(settings)
             project_dir = _create_project(sftp, directory, task_id)
+            send({"kind": "deployment", "projectPath": project_dir})
             root = _asset_directory(settings, project_dir)
             explicit_aliases = {row["alias"].casefold() for row in requirements if row.get("alias")}
             annotations = [row for row in prepared if row["name"].casefold() not in explicit_aliases]
@@ -1311,6 +1393,7 @@ def prepare_guided_models(settings, rows, resources, emit, stop, deadline, progr
 
         with client.open_sftp() as sftp:
             project = _create_project(sftp, directory, task_id)
+            send({"kind": "deployment", "projectPath": project})
             root = _asset_directory(settings, project)
             scope = (settings.get("remoteHost"), settings.get("remotePort", 22), settings.get("remoteUser"))
             candidates = None
@@ -1360,8 +1443,6 @@ def prepare_guided_models(settings, rows, resources, emit, stop, deadline, progr
 
             def prepare_remote(row, resource, log):
                 repo = row["repoId"]
-                if not repo_id(repo) or "checkpoint" in row["components"]:
-                    raise ModelFailure("MODEL_REPOSITORY_UNRESOLVED", "无法核实仓库 ID，请明确组织/模型名或指定服务器路径。")
                 log("本地没有可用副本，正在获取固定版本和文件清单。")
                 log("Hugging Face 官方客户端" + ("可用" if model_hub.available() else "未安装，使用公开 API") +
                     "，工作台专用认证" + ("已配置" if os.environ.get("RESEARCH_HF_TOKEN") else "未配置（匿名）") + "。")
@@ -1442,7 +1523,14 @@ def prepare_guided_models(settings, rows, resources, emit, stop, deadline, progr
                 def load(path):
                     row.update(status="checking", message="正在使用所选环境进行 CPU 离线加载")
                     progress(rows)
-                    return probe(path, {"components": row["components"], "loaders": row["loaders"]})
+                    request = {"components": row["components"], "loaders": row["loaders"]}
+                    if row.get("interfaces"):
+                        request["interfaces"] = row["interfaces"]
+                        log("按已确认的协议执行 CPU 接口测试，不使用实验样本。")
+                    receipt = probe(path, request)
+                    if not set(row.get("interfaces", [])) <= set(receipt.get("verifiedInterfaces", [])):
+                        raise ModelFailure("MODEL_INTERFACE_MISMATCH", "未取得所需接口测试的有效结果。")
+                    return receipt
 
                 try:
                     names = "、".join(row.get("aliases", [])) or repo
@@ -1477,7 +1565,7 @@ def prepare_guided_models(settings, rows, resources, emit, stop, deadline, progr
                         except (OSError, ValueError) as error:
                             failure = str(error) if isinstance(error, ValueError) else "无法读取模型目录。"
                             log(f"候选核验失败。{failure}", "warning")
-                            if isinstance(error, ModelFailure) and error.code == "MODEL_ENVIRONMENT":
+                            if isinstance(error, ModelFailure) and error.code in {"MODEL_ENVIRONMENT", "MODEL_INTERFACE_MISMATCH"}:
                                 raise
                             if row.get("manualPath"):
                                 raise ModelFailure("MODEL_MANUAL_PATH_INVALID", failure + " 请更换或清除指定路径。") from None
@@ -1488,6 +1576,8 @@ def prepare_guided_models(settings, rows, resources, emit, stop, deadline, progr
                         break
                     else:
                         log(f"已检查 {len(checked)} 个本地候选，均不可用。")
+                        if not repo_id(repo) or "checkpoint" in row["components"]:
+                            raise ModelFailure("MODEL_REPOSITORY_UNRESOLVED", "仓库尚未确定，请先核对模型推荐、仓库 ID 或授权的服务器路径。")
                         if not allowed:
                             raise ModelFailure("AUTO_DOWNLOAD_DISABLED", failure + " 本次仅核验本地模型，可点击「下载缺失模型」。")
                         row.pop("catalogPath", None)
@@ -1499,6 +1589,8 @@ def prepare_guided_models(settings, rows, resources, emit, stop, deadline, progr
                         row["catalogPath"] = publish_asset(sftp, root, dict(row, kind="model", hubCache=origin == "Hugging Face 缓存"),
                                                           path, send, abort, until)
                     row.update(status="ready", message=row["load"])
+                    if row.get("revision"):
+                        log(f"固定版本 {row['revision']}。{row['load']}")
                     log(f"离线核验通过，资源绑定成功 · {path}")
                 except (TimeoutError, InterruptedError):
                     raise
@@ -1549,6 +1641,8 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
     emit({"kind": "phase", "phase": "检查实验启动参数"})
     try:
         plan = validate_execution_plan(execution_plan, inputs)
+        if graph := settings.get("dependencyPlan"):
+            dependencies.check_code({"dependencyPlan": graph, "executionPlan": plan}, design)
         preflight_execution_plan(design, plan)
     except ValueError as error:
         raise ExecutionPlanError(str(error)) from None
@@ -1601,6 +1695,17 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
             if bindings:
                 run_environment["RESEARCH_RESOURCE_BINDINGS"] = json.dumps(bindings, sort_keys=True)
             media_identity = {}
+            if graph:
+                runtime = Path(research_steps.__file__).read_text(encoding="utf-8")
+                media_identity.update(dependencyPlan=graph, helper=hashlib.sha256(runtime.encode()).hexdigest(),
+                                      variant=variant, route=route, bindings=bindings)
+            if settings.get("derivedArtifacts"):
+                media_identity["derivedArtifacts"] = settings["derivedArtifacts"]
+            if frozen := settings.get("frozenProtocol"):
+                run_environment["RESEARCH_PROTOCOL"] = json.dumps(
+                    frozen["parameters"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                run_environment["RESEARCH_PROTOCOL_SHA256"] = frozen["hash"]
+                media_identity["protocolHash"] = frozen["hash"]
             if media_timing:
                 timing_file = posixpath.join(run_dir, ".research-media-timing.json")
                 content = json.dumps(media_timing, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
@@ -1644,6 +1749,8 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
             sftp.get_channel().settimeout(max(0.1, min(12, until - time.monotonic())))
             src = posixpath.join(run_dir, "src")
             sftp.mkdir(src, mode=0o700)
+            if graph:
+                _write_sftp(sftp, posixpath.join(src, "research_steps.py"), runtime)
             known_dirs = {src}
             for file in files:
                 if not _checkpoint(abort, until):
@@ -1665,6 +1772,10 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
             workflow = {"plan": plan, "steps": steps, "resume": bool(resume), "eventMarker": event_marker,
                         "identity": hashlib.sha256(identity.encode("utf-8")).hexdigest(),
                         "modelPaths": sorted(set(model_paths.values()))}
+            if settings.get("derivedArtifacts"):
+                workflow["derivedArtifacts"] = settings["derivedArtifacts"]
+            if graph:
+                workflow["dependencyPlan"] = graph
             if staged:
                 common = json.dumps({"files": files, "requirements": design["requirements"],
                                      "python": [executable, facts.get("pythonVersion")], "device": request,
@@ -1689,14 +1800,28 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
         started = False
         reused_run = finished = False
         current_step = workflow_error = blocked_inputs = ""
+        internal = {n["alias"] for n in graph["nodes"]} if graph else set()
+        internal_error = pilot_passed = False
 
         def receive(event):
             nonlocal started, reused_run, finished, current_step, workflow_error, blocked_inputs
+            nonlocal internal_error, pilot_passed
             kind = event.get("kind")
             if kind == "log":
                 message = event.get("message", "")
                 if message.startswith("Experiment blocked:"):
-                    blocked_inputs = message.partition(":")[2].strip()[:RESOURCE_BLOCKER_LIMIT]
+                    detail = message.partition(":")[2].strip()[:RESOURCE_BLOCKER_LIMIT]
+                    if internal:
+                        parsed = parse_resource_blocker(detail)
+                        needs = parsed["requirements"]
+                        if (needs and not parsed["routes"] and all(
+                                r.get("alias") in internal and r["role"] in {"events", "data"}
+                                and not r.get("annotation") for r in needs)):
+                            internal_error = True
+                            send({"kind": "log", "level": "warning", "message":
+                                  "DependencyError: 生成代码将计划内产物误报为外部输入，请检查生成顺序。" + detail})
+                            return
+                    blocked_inputs = detail
                 if message == RUN_MARKER:
                     if not started:
                         started = True
@@ -1708,6 +1833,17 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
                     except ValueError:
                         return
                     if not isinstance(packet, dict):
+                        return
+                    if isinstance(packet.get("dependency"), dict):
+                        dep = packet["dependency"]
+                        if dep.get("alias") == "@pilot" and dep.get("status") == "passed":
+                            pilot_passed = True
+                        send({"kind": "dependency", "alias": dep.get("alias"), "status": dep.get("status"),
+                              "count": dep.get("count"), "stage": dep.get("stage")})
+                        if dep.get("alias") == "@pilot" and dep.get("status") == "running":
+                            send({"kind": "phase", "phase": "小样本预实验", "guidedStage": "deploy"})
+                        if dep.get("alias") == "@pilot" and dep.get("status") == "failed":
+                            current_step = dep.get("stage") or "run"
                         return
                     if packet.get("outputPath") == posixpath.join(run_dir, "output"):
                         send({"kind": "deployment", "outputPath": packet["outputPath"]})
@@ -1733,8 +1869,12 @@ def run_generated(settings, design, datasets, emit, stop, budget_seconds, *, env
             raise TimeoutError("远程运行已达到本轮时间上限。")
         if code > 0 and blocked_inputs:
             send({"kind": "execution_blocked", "message": blocked_inputs, "step": current_step or "run"})
+        elif internal_error and code in (0, 69):
+            return 1
         if code != 0 and workflow_error:
             raise ExecutionPlanError(workflow_error)
+        if code == 0 and graph and not pilot_passed:
+            raise GuidedRunError("未收到预实验通过记录，无法确认正式运行。")
         if code == 0 and (not (started or reused_run) or (staged and not finished)):
             raise GuidedRunError("远程启动程序未确认实验开始。请查看远程日志。")
         return code

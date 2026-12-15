@@ -5,7 +5,7 @@ import json
 import re
 
 
-RESOURCE_ROLES = frozenset({"data", "video", "model", "baseline", "scorer", "code", "config", "events",
+RESOURCE_ROLES = frozenset({"data", "video", "model", "protocol", "baseline", "scorer", "code", "config", "events",
                             "labels", "generator", "unknown"})
 RESOURCE_BLOCKER_LIMIT = 8000
 _PREFIX = re.compile(r"^Experiment\s+blocked\s*\\?[:：]\s*", re.I)

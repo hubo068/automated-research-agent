@@ -122,6 +122,7 @@ def workflow_filesystem(namespace):
 
     # Windows lacks flock and normally restricts symlinks. Emulate those OS
     # primitives while the real fixture still receives argv in a subprocess.
+    from workflow_windows import replace_with_retry
     links = {}
     resolve = Path.resolve
     is_symlink = Path.is_symlink
@@ -147,6 +148,7 @@ def workflow_filesystem(namespace):
         exec(WORKFLOW_LAUNCHER, namespace)
     namespace["private_directory"] = mkdir
     with patch.object(os, "O_NOFOLLOW", 0, create=True), patch.object(Path, "symlink_to", link), \
+         patch.object(Path, "replace", replace_with_retry), \
          patch.object(Path, "resolve", resolve_link), \
          patch.object(Path, "is_symlink", lambda path: path in links or is_symlink(path)):
         yield

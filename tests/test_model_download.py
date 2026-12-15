@@ -14,7 +14,6 @@ import unittest
 from unittest.mock import patch
 
 import guided_runner
-import model_hub
 from model_assets import bind_arguments, bind_models, model_files, model_requirements, public_model
 from model_hub import ModelFailure
 from model_transfer import _stream, mirror_url, partial, retry, stage_model_file
@@ -204,9 +203,9 @@ class ModelTransfer(unittest.TestCase):
             return operation(SimpleNamespace(open_sftp=lambda: self.remote), send, abort, until)
         settings = {"taskId": "3"*32, "assetRoot": "/assets", "codeDir": "/work", "remotePython": "/env/python"}
         rows = model_requirements({}, [{"id": "backbone", "repoId": "lab/net", "kind": "model"}])
-        def run(**extras):
+        def run(policy="auto", **extras):
             return guided_runner.prepare_guided_models(settings, [dict(rows[0], **extras)], [], self.logs.append,
-                                                       self.stop, self.until, lambda _: None)[0]
+                                                       self.stop, self.until, lambda _: None, policy=policy)[0]
         def probe(_, python, path, req):
             if req.get("space"):
                 return {"freeBytes": 1000}
@@ -221,6 +220,7 @@ class ModelTransfer(unittest.TestCase):
             self.assertEqual(run(manualPath="/stale")["reasonCode"], "MODEL_MANUAL_PATH_INVALID")
             settings["modelAutoDownload"] = False
             self.assertEqual(run(priorPath="/stale")["reasonCode"], "AUTO_DOWNLOAD_DISABLED")
+            self.assertEqual(run(repoId="shared-vlm", policy="lookup")["reasonCode"], "MODEL_REPOSITORY_UNRESOLVED")
             settings["modelAutoDownload"] = True
             self.assertEqual(run(repoId="unknown_name")["reasonCode"], "MODEL_REPOSITORY_UNRESOLVED")
             resolve.assert_not_called()
@@ -230,7 +230,8 @@ class ModelTransfer(unittest.TestCase):
             self.assertEqual(get.call_count, 2)
             self.assertEqual(run()["status"], "ready")
             resolve.assert_called_once()
-        log = "\n".join(e["message"] for e in self.logs)
+        self.assertIn({"kind": "deployment", "projectPath": "/work/r-" + settings["taskId"][:12]}, self.logs)
+        log = "\n".join(e["message"] for e in self.logs if e["kind"] == "log")
         for part in ("[MODEL]", "[REASON] AUTO_DOWNLOAD_DISABLED", "候选核验失败", "资源绑定成功", "复用 0 个"):
             self.assertIn(part, log)
 

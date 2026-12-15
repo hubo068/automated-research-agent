@@ -21,6 +21,9 @@ from xml.etree import ElementTree
 from baseline_reproduction import BASELINE_FILE, baseline_artifact, validate_experiment_baseline
 from dataset_inspection import inspection_config_metadata
 from evaluation import evaluate
+import experiment_dependencies as dependencies
+import experiment_protocol
+import protocol_access
 from github_datasets import RESULT_DIRECTORIES, is_github_non_dataset_source
 from guided_runner import PATH_PART, validate_datasets, validate_design
 from model_assets import declared_models
@@ -1063,9 +1066,12 @@ def research_conversation_context(task, assessment, *, actions=()):
         for row in (guided.get("automaticResources") or [])[:16]
     ]
     context["missingResources"] = [
-        _chat_record(row, ("kind", "label", "status", "evidence"))
+        _chat_record(row, ("kind", "alias", "label", "status", "evidence", "dependencyIssue"))
         for row in (guided.get("missingResources") or [])[:16]
     ]
+    if graph := guided.get("dependencyPlan"):
+        context["dependencyPlan"] = graph
+        context["dependencyProgress"] = guided.get("dependencyProgress", {})
     context["recentTaskLogs"] = [
         _chat_record(row, ("time", "level", "source", "message"))
         for row in (task.get("logs") or [])[-22:]
@@ -1623,6 +1629,10 @@ def propose_directions(task, settings, analyses, environment):
         "说明协议的可比边界、可能失败条件和可证伪对照。没有预设评价标准时，可根据证据建议指标、对照和评测条件，"
         "并标为供研究者确认的建议，避免推定目标值。"
         "可行性要具体说明输入数据、训练预算和硬件/软件依赖，明确哪些数据集是建议且尚未经研究者批准。"
+        "每个方向还须给出 dataReadiness，availability 列出必需输入、已有来源和待核实条件，"
+        "derive 说明由输入计算的中间产物，annotationCost 估计新增独立标注的工作量和不确定性，"
+        "fallback 提出缺数据时的备选评测及其不可比较之处。优先推荐能用已有数据验证、无需新增人工标注的研究点。"
+        "不要把论文用到的全部评测集当作本研究必选，也不要把实验中可计算的特征、描述、索引或关键帧列为外部数据。"
         "硬件和工具只使用提供的已测事实；状态未核实就给出最低可行方案和待核对条件。"
         "实验写明固定数据划分、主指标、强基线、候选、消融或无效时如何反驳。"
         "为每个方向在 datasetQueries 给 1 到 3 个适合 GitHub 公共仓库查找的短检索词，优先用正式公开数据集名或缩写，"
@@ -1633,6 +1643,7 @@ def propose_directions(task, settings, analyses, environment):
         "modelRequirements 中 role 分 candidate、baseline、evaluation，components 只填 weights、config、tokenizer、processor。"
         "从零训练或无外部模型时填空数组。不得把文献提及的所有模型列为必需。"
         '仅输出 JSON：{"coverageNote":"","directions":[{"paperId":"","paperIds":[""],"title":"","paperTitle":"","keywords":[""],'
+        '"dataReadiness":{"availability":"","derive":"","annotationCost":"","fallback":""},'
         '"datasetQueries":[""],"modelRequirements":[{"repoId":"","revision":"","role":"candidate","components":[]}],"novelty":"","feasibility":"","experiment":""}]}。',
         {
             "project": _task_context(task), "environment": _compact(environment),
@@ -1684,11 +1695,15 @@ def propose_directions(task, settings, analyses, environment):
         if any(_title_key(paper_title) == _title_key(references[value]["title"]) for value in paper_ids):
             continue
         titles.add(title.casefold())
+        review = item.get("dataReadiness")
+        readiness = {key: _limited(review[key], 450) for key in ("availability", "derive", "annotationCost", "fallback")
+                     if isinstance(review, dict) and isinstance(review.get(key), str) and review[key].strip()}
         directions.append({
             "id": uuid4().hex, "title": title, "paperTitle": paper_title, "keywords": keywords,
             "referencePaperId": paper_id, "referencePaperTitle": reference_title,
             "referencePaperIds": paper_ids, "references": [references[value].copy() for value in paper_ids],
             "datasetQueries": queries,
+            **({"dataReadiness": readiness} if readiness else {}),
             "modelRequirements": declared_models(item.get("modelRequirements"), json.dumps(
                 [_task_context(task), task.get("guided", {}).get("notes"), relevant], ensure_ascii=False)),
             "novelty": novelty, "feasibility": feasibility, "experiment": experiment,
@@ -1857,27 +1872,50 @@ def _inspection_context(guided):
 
 
 def plan_experiment_resources(task, settings, direction, catalog, evidence, diagnostic, *, stop, deadline,
-                              required_inputs=()):
+                              required_inputs=(), dependencies_context=None):
     """Ask for concrete required roles, with source selection limited to the verified catalog."""
     guided = task["guided"]
     payload = {"project": _task_context(task), "direction": _compact(direction),
                "notes": _limited(guided.get("notes"), 4500), "previousInputCheck": _limited(diagnostic, 1800),
                "currentInputs": _dataset_aliases(task), "evidence": evidence[:14000], "catalog": catalog,
                "selectedRoute": guided.get("evaluationRoute"), "requiredInputs": required_inputs,
-               **_reproduction_reference_context(guided, direction)}
+               "frozenProtocol": experiment_protocol.contract(guided),
+               "baselineSelection": guided.get("baselineSelection")}
+    if dependencies_context:
+        payload["dependencyContext"] = dependencies_context
     if inspection := _inspection_context(guided):
         payload["datasetInspection"] = inspection
     return _ask(
         task, settings,
         "为当前实验识别还必须补齐的资源。现有已选输入、评测协议和本轮明确要运行的比较方法决定资源需求。"
-        "referenceAnalyses 是研究点引用的资料，selectedBaselinePaper 才是研究者指定的复现论文。"
+        "只核对本次选定的研究方案。dataReadiness.fallback 是未授权备选，不是本轮方案。"
+        "论文提及、README 比较表及推荐数据集均不构成授权。不能从其他数据集代替评测。"
         "baselineSelection 明确跳过时，只准备候选实验、消融和评测所需的资源。"
         "保持已确认的研究协议、模型规模、方法与评测口径。不要因为论文顺带提到其他模型或方法就要求下载。"
         "datasetInspection 是准备后实际读取的数据结构、目录及文档章节证据。先对照已有别名和已读取结构判断能否满足协议，"
         "只在外部资源确属必要且未有足够匹配证据时提出新增需求。结构或目录仅部分读取时，未看到的成员仍需在运行时核验。"
         "配置 JSON 中的帧率、时间单位、字段名或相对路径说明读取方式，实际输入仍需按存在路径和评测版本确认。"
         "把协议规定由已授权输入在实验中生成的中间文件与外部数据区分开。已有输入足以按协议派生清单、事件或索引时，"
-        "这些是代码应生成的产物。独立评测标签、指定基线、模型和评分实现只能按原协议取得。"
+        "先构建完整无环依赖图。dependencyContext.bound 为已有外部别名，直接复用，不重复申请。"
+        "previousMissing 是旧任务阻塞线索，须复核其实际来源。沿用对应步骤的 alias。不得因旧提示而新增人工标注。"
+        "若收到 unresolved 或 previousPlan，补全之前遗漏的生产步骤，仅返回完整的内部节点，保留原别名，"
+        "不能新增外部授权或删除既定方案。无法确认的上游须保留原依赖，不得用假数据通过。"
+        "inputs 只写数组，最多 16 个授权数据、已声明模型和上游产物的单级别名。"
+        "协议键、种子、参数值、论文链接和路径不属于文件，方法中按冻结协议说明。method 为 6–1800 字符字符串。"
+        "每个中间产物必须声明生产步骤，标明 stage=freeze、run 或 report。"
+        "如需冻结样本，显式声明由标注和真实输入生成的主清单，stage=freeze 且 manifest=true，后续使用相同清单。"
+        "视觉描述须同时依赖实际视频或图片及所用模型。仅在内存中维护的记忆、事实表、消融状态用 delivery=state，"
+        "kind=data，stage=run，列明上游和隔离、初始化、更新方式，不能要求预先上传。"
+        "run 阶段预测可直接依赖同进程 state，产生逐样本预测文件。report 读取预测和授权评分输入，不能依赖内存对象。"
+        "仅用已有独立答案评分。请写清限制和评分用途，不得生成评测真值。"
+        "可小样本验证的任务请返回 pilot=true。独立评测标签必须保持外部输入。"
+        "实验代码生成并保存的中间文件用 delivery=derive，kind=events 或 data，inputs 列实际输入别名，"
+        "method 写明从输入到产物的计算方法、模型及时间边界。需要读取画面时 needsMedia=true，"
+        "inputs 须含已核实的视频、图片目录或本轮配套视频别名，标注本身不提供画面。输出描述、特征、索引或关键帧清单，"
+        "需在实验中由已授权的输入生成，不要假定预先存在人工记录。不要从问答真值或未来帧生成记忆。"
+        "已有文件用 delivery=existing 及其原别名。配套下载用 external。"
+        "独立评测标签、指定基线、模型和评分实现只能按原协议取得。只有当前指标确实需要独立标注且现有数据无法覆盖时，"
+        "才用 delivery=manual 和 kind=labels 请求裁决。不得主动新增标注任务或评测指标。"
         "requiredInputs 非空时，只处理其中列出的公共和选定路线输入，每个 id 单独返回一条匹配记录，保留 role 为 kind。"
         "填入对应 requirementId，并使用给定 alias；未指定 alias 时可以引用验证过的现有输入或给出新别名。"
         "保留实际评测资源与阶段约束。独立标注只能来自可核实的评测发布，不能由测试答案、模型输出或论文配图替代。"
@@ -1889,8 +1927,9 @@ def plan_experiment_resources(task, settings, direction, catalog, evidence, diag
         "数据文件填写清单中的相对路径，视频填写确切的 archiveSets 条目、视频文件或视频目录。"
         "评分器和基线如果有适用入口写入 path，模型目录 path 留空。不要造路径或来源。"
         "对于模型标明 modelRole 为 candidate、baseline 或 evaluation。仅基线需要的模型须标 baseline。"
-        '只返回 JSON {"requirements":[{"modelRole":"candidate","requirementId":"requiredInputs 的 id 或空字符串",'
+        '只返回 JSON {"pilot":true,"requirements":[{"modelRole":"candidate","requirementId":"requiredInputs 的 id 或空字符串",'
         '"kind":"data|video|model|baseline|scorer|code|config|events|labels|generator|unknown",'
+        '"delivery":"existing|derive|state|external|manual","stage":"freeze|run|report","manifest":false,"inputs":[],"method":"","needsMedia":false,'
         '"alias":"唯一的英文别名","label":"具体资源名称","evidence":"连续引文","candidate":"source-1 或空字符串","path":"相对路径或空字符串"}]}。',
         payload, timeout=55, read_timeout=45, stop=stop, deadline=deadline, fast_planning=True,
     )
@@ -2011,7 +2050,7 @@ EXPERIMENT_INPUTS = (
     "发布的模型预测只用于协议允许的对照。原始基线或评分实现为必需时，使用与协议一致且已授权的本地实现。"
     "managed-resource 是已按公开版本和文件摘要准备的本地资源，使用 data_dir / name 访问。"
     "其中 role 指明用途，entry 指明仓库树内的入口，shape 指明是文件还是目录。带 archive 的视频在此处已解包。"
-    "使用 data_dir / name 加载托管模型目录，保持 local_files_only=True，并从托管代码目录按指定协议加载正式实现。"
+    "托管模型优先从 RESEARCH_MODEL_PATHS 按别名查找，保持 local_files_only=True，并从托管代码目录按指定协议加载正式实现。"
     "selectedEvaluationRoute 已确定时，只执行对应路线。RESEARCH_EVALUATION_ROUTE 提供路线 id；"
     "RESEARCH_RESOURCE_BINDINGS 提供资源需求 ID 到别名的 JSON 映射，按阶段只读取本阶段可见的别名。"
     "RESEARCH_MEDIA_TIMING_FILE 可提供平台生成的只读媒体时间核验 JSON。"
@@ -2118,8 +2157,8 @@ def _planning_input(payload):
         "title": project.get("title"), "goal": _limited(project.get("goal"), 500),
         "direction": {"title": direction.get("title"), "experiment": _limited(direction.get("experiment"), 600)},
         "datasetAliases": payload["datasetAliases"],
-        **{key: payload[key] for key in ("executionPlan", "datasetInspection", "selectedEvaluationRoute",
-                                         "publishedBaseline", "comparisonMode") if payload.get(key)},
+        **{key: payload[key] for key in ("executionPlan", "datasetInspection", "selectedEvaluationRoute", "frozenProtocol", "derivedArtifacts",
+                                         "publishedBaseline", "comparisonMode", "dependencyPlan") if payload.get(key)},
         "environment": {key: environment.get(key) for key in ("executionDevice", "pythonVersion")},
         "metrics": [{"name": _limited(item.get("name"), 100)} for item in (project.get("metrics") or [])[:4]
                     if isinstance(item, dict)],
@@ -2232,10 +2271,29 @@ def generate_experiment(task, settings, direction, notes, environment, *, stop=N
         "project": _task_context(task), "direction": _compact(direction), "notes": _limited(notes, 4500),
         "environment": _compact(environment), "datasetAliases": _dataset_aliases(task),
         "selectedEvaluationRoute": guided.get("evaluationRoute"),
-        "preparedModels": [{k: row.get(k) for k in ("repoId", "revision", "components", "roles")}
+        "preparedModels": [{k: row.get(k) for k in ("repoId", "revision", "components", "roles", "aliases")}
                            for row in guided.get("modelAssets", []) if row.get("status") == "ready"],
         **_reproduction_reference_context(guided, direction),
     }
+    if graph := guided.get("dependencyPlan"):
+        payload["dependencyPlan"] = graph
+        comparison_rules += dependencies.RULES
+        if (guided.get("executionPlan") or {}).get("mode") == "staged":
+            comparison_rules += ("三阶段必须用位置参数 stage，choices=['freeze','run','report']，"
+                                 "兼容 --manifest-hash，校验平台生成的 JSONL 清单文件 SHA256。")
+    elif derived := guided.get("derivedArtifacts"):
+        payload["derivedArtifacts"] = derived
+        comparison_rules += (
+            "derivedArtifacts 是运行阶段必须从 inputs 实际计算的中间产物。不能从数据目录索取这些产物，"
+            "不得将它们当作未绑定的输入阻断实验。按 method 实现和使用每一项，"
+            "在 --output-dir 下创建 derived 子目录，按每项 output 写入非空 UTF-8 JSONL，每行一个非空对象。"
+            "关键帧或特征可单独写入输出目录，清单记录相对路径、输入标识和定位信息。"
+            "流式任务只允许使用截至查询时已出现的内容。评测真值不能用于生成观测或检索记忆。"
+            "如缺原始输入，应精确报告原始输入及失败原因，禁止虚构数据。")
+    if frozen := experiment_protocol.contract(guided):
+        experiment_protocol.check_arguments(guided, guided.get("executionPlan") or {})
+        payload["frozenProtocol"] = frozen
+        comparison_rules += experiment_protocol.CODE_RULES
     if plan := _input_plan_context(guided):
         payload["executionPlan"] = plan
     if inspection := _inspection_context(guided):
@@ -2363,6 +2421,9 @@ def generate_experiment(task, settings, direction, notes, environment, *, stop=N
         "已生成的 Python 文件会在 acceptedPythonSymbols 列出实际定义的函数和类，引用时遵循清单的接口约定。"
         "入口只组织运行，其他文件按职责实现。对照数据约定处理真实实验。"
     ) + comparison_rules + file_format + dependency_policy
+    if frozen:
+        file_prompt += ("protocolCoverage 只统计此前已生成文件中能静态确认的读取位置。"
+                        "按分工使用 allowed 中的键。missing 可能由后续模块或传参补齐，不要在入口重复实现。")
     component_prompt = (
         "只实现 targetFile 指定的方法，使用 data 参数中的已校验数据。按清单签名返回真实 observations。"
         "保持清单中的接口约定，已生成文件的可用函数和类列于 acceptedPythonSymbols。"
@@ -2383,6 +2444,9 @@ def generate_experiment(task, settings, direction, notes, environment, *, stop=N
             else:
                 data = {**payload, "manifest": manifest, "targetFile": contract,
                         "acceptedPythonSymbols": _experiment_symbols(files)}
+                if frozen:
+                    trees = experiment_protocol.code_trees(files.values())
+                    data["protocolCoverage"] = protocol_access.analyze(trees, frozen["parameters"])[1]
                 prompt = component_prompt if split_methods and path in LOCAL_METHOD_FUNCTIONS else file_prompt
                 try:
                     result = call_step(step, prompt + "尽量控制在 150 行以内。", data, experiment_code=True)
@@ -2414,6 +2478,61 @@ def generate_experiment(task, settings, direction, notes, environment, *, stop=N
         raise InterruptedError("已停止生成实验代码。")
     design = validate_design({"summary": manifest["summary"], "requirements": manifest["requirements"],
                               "files": [files[entry["path"]] for entry in manifest["files"]]})
+    if frozen or graph:
+        # Stage all changes in memory. The persisted files remain resumable even if the
+        # model times out, the process stops, or a proposed correction breaks another file.
+        trial = files.copy()
+        editable = {p for p in files if p.endswith(".py") and p != BASELINE_FILE
+                    and not (split_methods and p == "methods.py")}
+        repaired = []
+        limit = 3
+        seen = set()
+        for attempt in range(limit + 1):
+            if stop is not None and stop.is_set():
+                raise InterruptedError("已停止生成实验代码。")
+            try:
+                experiment_protocol.check_code(guided, design)
+            except ValueError as error:
+                mismatch = str(error)
+                path = getattr(error, "path", None) or next(
+                    (p for p in trial if mismatch.startswith(p + ":")), EXPERIMENT_ENTRY)
+                report = getattr(error, "report", {})
+                if attempt == limit or path not in editable:
+                    raise ValueError(f"{mismatch} 已保留修正前的生成进度。") from None
+            else:
+                if receipt is not None:
+                    design = validate_experiment_baseline(design, receipt)
+                if repaired:
+                    files = trial
+                    save()
+                emit("protocol_checked", paths=list(dict.fromkeys(repaired)))
+                return design
+
+            index, target = next((i, r) for i, r in enumerate(manifest["files"], 1) if r["path"] == path)
+            prefix = "按依赖计划和协议修正" if graph else "按冻结协议修正"
+            step = {"label": f"{prefix} {path}", "path": path, "index": index, "total": total}
+            emit("protocol_mismatch", **step, reason=mismatch, attempt=attempt+1, limit=limit)
+            data = {**payload, "manifest": manifest, "targetFile": target, "previous": trial[path],
+                    "acceptedPythonSymbols": _experiment_symbols(trial), "mismatch": mismatch,
+                    "protocolCheck": report, "repairAttempt": attempt+1}
+            seen.add((path, trial[path]["content"]))
+            try:
+                answer = call_step(step, file_prompt + (
+                    "仅修复 mismatch，保留研究方法、其他文件的接口及已正确读取的参数。"
+                    "protocolCheck.references 是各顶层键的读取位置。unexpected 是未冻结的顶层键，"
+                    "核对 nestedMatches 与实际冻结结构，不可猜测同义关系或补造值。"
+                    "missing 是全项目尚未核实读取的键，仅在职责相符处接入实际逻辑。"
+                    "必要时直接在当前模块从环境读同一协议。不得用空读、伪造结果或删除核验规避检查。"
+                ), data, experiment_code=True, retry=False)
+                candidate = _experiment_file(answer, path, split_methods=split_methods)
+                if (path, candidate["content"]) in seen:
+                    raise ValueError(f"{mismatch} 修正内容重复，已停止自动重试。")
+                trial[path] = candidate
+                design = validate_design(dict(design, files=[trial[r["path"]] for r in manifest["files"]]))
+                repaired.append(path)
+            except ValueError as error:
+                report_error("step_failed", step, error)
+                raise
     return validate_experiment_baseline(design, receipt) if receipt is not None else design
 
 

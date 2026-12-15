@@ -10,6 +10,61 @@ from pathlib import Path
 from unittest.mock import patch
 
 from guided_runner import _PROBE, PROBE_PREFIX, probe_conda_environments, probe_disk_space, probe_environment
+from server import InputError, Workspace
+
+
+class SettingsCodeSpaceTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.work = Workspace(Path(folder.name), seed_demo=False)
+        self.addCleanup(self.work.close)
+        self.work.settings.update(codeDir="/code", remoteHost="lab.invalid", remoteUser="user",
+                                  remotePassword="fixture-password", githubToken="fixture-token")
+
+    def test_saved_remote_without_task_only_reports_code_disk(self):
+        facts = {"diskSpace": [{"kind": "assets", "freeBytes": 123}, {"kind": "code", "freeBytes": 0}],
+                 "diskCheckedAt": "2026-12-15T03:04:05+00:00"}
+        with patch("server.probe_disk_space", return_value=facts) as probe:
+            result = self.work.code_directory_space()
+        self.assertEqual(result, {"freeBytes": 0, "diskCheckedAt": facts["diskCheckedAt"], "remote": True})
+        settings = probe.call_args.args[0]
+        self.assertEqual(settings["codeDir"], "/code")
+        self.assertNotIn("githubToken", settings)
+        self.assertNotIn("apiKey", settings)
+        self.assertFalse(self.work.tasks)
+
+    def test_unavailable_remote_never_reports_local_or_assets(self):
+        with patch("server.probe_disk_space", side_effect=[
+                {"diskSpace": [{"kind": "assets", "freeBytes": 123}]}, TimeoutError("fixture-password")]) as probe:
+            with self.assertRaisesRegex(InputError, "服务器代码目录"):
+                self.work.code_directory_space()
+            with self.assertRaises(InputError) as error:
+                self.work.code_directory_space()
+            self.assertNotIn("fixture-password", str(error.exception))
+            self.work.settings["remoteUser"] = ""
+            with self.assertRaisesRegex(InputError, "SSH 用户"):
+                self.work.code_directory_space()
+            self.assertEqual(probe.call_count, 2)
+
+    def test_reject_result_when_settings_changed_during_probe(self):
+        def change(*args):
+            self.work.settings["codeDir"] = "/other"
+            return {"diskSpace": [{"kind": "code", "freeBytes": 123}], "diskCheckedAt": "2026-12-15"}
+        with patch("server.probe_disk_space", side_effect=change), self.assertRaisesRegex(InputError, "已更改"):
+            self.work.code_directory_space()
+
+    def test_local_and_missing_directory(self):
+        self.work.settings.update(remoteHost="", remoteUser="", codeDir=str(self.work.data_dir))
+        with patch("server.probe_disk_space") as probe:
+            result = self.work.code_directory_space()
+            self.assertFalse(result["remote"])
+            self.assertGreaterEqual(result["freeBytes"], 0)
+            for path in ("", str(self.work.data_dir / "missing")):
+                self.work.settings["codeDir"] = path
+                with self.assertRaises(InputError):
+                    self.work.code_directory_space()
+            probe.assert_not_called()
 
 
 class GuidedDiskSpaceTests(unittest.TestCase):
